@@ -7,7 +7,7 @@ import (
 )
 
 func (s *Driver) GetPluginInfo(_ lctx.Context, preq *lcsi.GetPluginInfoRequest) (*lcsi.GetPluginInfoResponse, error) {
-	llog.V(6).InfoS("GetPluginInfo: called", "preq", *preq)
+	llog.V(6).InfoS("GetPluginInfo: called", "preq", preq)
 	resp := &lcsi.GetPluginInfoResponse{
 		Name:          DriverName,
 		VendorVersion: driverVersion,
@@ -17,7 +17,7 @@ func (s *Driver) GetPluginInfo(_ lctx.Context, preq *lcsi.GetPluginInfoRequest) 
 }
 
 func (s *Driver) GetPluginCapabilities(_ lctx.Context, preq *lcsi.GetPluginCapabilitiesRequest) (*lcsi.GetPluginCapabilitiesResponse, error) {
-	llog.V(6).InfoS("GetPluginCapabilities: called", "preq", *preq)
+	llog.V(6).InfoS("GetPluginCapabilities: called", "preq", preq)
 	resp := &lcsi.GetPluginCapabilitiesResponse{
 		Capabilities: []*lcsi.PluginCapability{
 			{
@@ -41,6 +41,6 @@ func (s *Driver) GetPluginCapabilities(_ lctx.Context, preq *lcsi.GetPluginCapab
 }
 
 func (s *Driver) Probe(_ lctx.Context, preq *lcsi.ProbeRequest) (*lcsi.ProbeResponse, error) {
-	llog.V(6).InfoS("Probe: called", "preq", *preq)
+	llog.V(6).InfoS("Probe: called", "preq", preq)
 	return &lcsi.ProbeResponse{}, nil
 }

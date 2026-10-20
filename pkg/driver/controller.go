@@ -28,6 +28,9 @@ import (
 )
 
 type controllerService struct {
+	// Answers Unimplemented for controller RPCs this driver does not serve (required by CSI spec >= v1.10 bindings).
+	lcsi.UnimplementedControllerServer
+
 	cloud               lscloud.Cloud
 	inFlight            *lsinternal.InFlight
 	createGate          *lsinternal.Semaphore
@@ -86,11 +89,11 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		serr lserr.IError
 	)
 
-	llog.V(5).InfoS("[INFO] - CreateVolume: Called", "request", *preq)
+	llog.V(5).InfoS("[INFO] - CreateVolume: Called", "request", preq)
 
 	// Validate the create volume request
 	if err := validateCreateVolumeRequest(preq); err != nil {
-		llog.ErrorS(err, "[ERROR] - CreateVolume: Invalid request", "request", *preq)
+		llog.ErrorS(err, "[ERROR] - CreateVolume: Invalid request", "request", preq)
 		ns, name := getCreateVolumeRequestNamespacedName(preq)
 		s.k8sClient.PersistentVolumeClaimEventWarning(pctx, ns, name, "CsiCreateVolumeInvalidRequest", err.Error())
 		return nil, err
@@ -336,10 +339,10 @@ func pickAvailabilityZone(requirement *lcsi.TopologyRequirement) string {
 }
 
 func (s *controllerService) DeleteVolume(pctx lctx.Context, preq *lcsi.DeleteVolumeRequest) (*lcsi.DeleteVolumeResponse, error) {
-	llog.InfoS("[INFO] - DeleteVolume: called", "request", *preq)
+	llog.InfoS("[INFO] - DeleteVolume: called", "request", preq)
 
 	if err := validateDeleteVolumeRequest(preq); err != nil {
-		llog.ErrorS(err, "[ERROR] - DeleteVolume: Invalid request", "request", *preq)
+		llog.ErrorS(err, "[ERROR] - DeleteVolume: Invalid request", "request", preq)
 		return nil, err
 	}
 
@@ -429,7 +432,7 @@ func (s *controllerService) DeleteVolume(pctx lctx.Context, preq *lcsi.DeleteVol
 }
 
 func (s *controllerService) ControllerPublishVolume(pctx lctx.Context, preq *lcsi.ControllerPublishVolumeRequest) (result *lcsi.ControllerPublishVolumeResponse, err error) {
-	llog.V(5).InfoS("[INFO] - ControllerPublishVolume: Called", "request", *preq)
+	llog.V(5).InfoS("[INFO] - ControllerPublishVolume: Called", "request", preq)
 
 	if err = validateControllerPublishVolumeRequest(preq); err != nil {
 		llog.ErrorS(err, "[ERROR] - ControllerPublishVolume: Invalid request")
@@ -476,10 +479,10 @@ func (s *controllerService) ControllerPublishVolume(pctx lctx.Context, preq *lcs
 }
 
 func (s *controllerService) ControllerUnpublishVolume(pctx lctx.Context, preq *lcsi.ControllerUnpublishVolumeRequest) (*lcsi.ControllerUnpublishVolumeResponse, error) {
-	llog.InfoS("[INFO] - ControllerUnpublishVolume: Called", "request", *preq)
+	llog.InfoS("[INFO] - ControllerUnpublishVolume: Called", "request", preq)
 
 	if err := validateControllerUnpublishVolumeRequest(preq); err != nil {
-		llog.ErrorS(err, "[ERROR] - ControllerUnpublishVolume: Invalid request", "request", *preq)
+		llog.ErrorS(err, "[ERROR] - ControllerUnpublishVolume: Invalid request", "request", preq)
 		return nil, err
 	}
 
@@ -865,7 +868,7 @@ func (s *controllerService) emitVolumeEvent(pctx lctx.Context, pvolumeID, pevent
 }
 
 func (s *controllerService) CreateSnapshot(pctx lctx.Context, preq *lcsi.CreateSnapshotRequest) (*lcsi.CreateSnapshotResponse, error) {
-	llog.V(4).InfoS("[INFO] - CreateSnapshot: called", "preq", *preq)
+	llog.V(4).InfoS("[INFO] - CreateSnapshot: called", "preq", preq)
 	if err := validateCreateSnapshotRequest(preq); err != nil {
 		llog.ErrorS(err, "CreateSnapshot: invalid request")
 		return nil, err
@@ -902,7 +905,7 @@ func (s *controllerService) CreateSnapshot(pctx lctx.Context, preq *lcsi.CreateS
 }
 
 func (s *controllerService) DeleteSnapshot(_ lctx.Context, preq *lcsi.DeleteSnapshotRequest) (*lcsi.DeleteSnapshotResponse, error) {
-	llog.V(4).InfoS("DeleteSnapshot: called", "preq", *preq)
+	llog.V(4).InfoS("DeleteSnapshot: called", "preq", preq)
 
 	if err := validateDeleteSnapshotRequest(preq); err != nil {
 		llog.ErrorS(err, "DeleteSnapshot: invalid request")
@@ -927,7 +930,7 @@ func (s *controllerService) DeleteSnapshot(_ lctx.Context, preq *lcsi.DeleteSnap
 }
 
 func (s *controllerService) ListSnapshots(_ lctx.Context, preq *lcsi.ListSnapshotsRequest) (*lcsi.ListSnapshotsResponse, error) {
-	llog.V(4).InfoS("ListSnapshots: called", "preq", *preq)
+	llog.V(4).InfoS("ListSnapshots: called", "preq", preq)
 
 	snapshotID := preq.GetSnapshotId()
 	if snapshotID != "" {
@@ -950,7 +953,7 @@ func (s *controllerService) ListSnapshots(_ lctx.Context, preq *lcsi.ListSnapsho
 }
 
 func (s *controllerService) ValidateVolumeCapabilities(pctx lctx.Context, preq *lcsi.ValidateVolumeCapabilitiesRequest) (*lcsi.ValidateVolumeCapabilitiesResponse, error) {
-	llog.V(4).InfoS("ValidateVolumeCapabilities: called", "preq", *preq)
+	llog.V(4).InfoS("ValidateVolumeCapabilities: called", "preq", preq)
 
 	volumeID := preq.GetVolumeId()
 	if volumeID == "" {
@@ -980,7 +983,7 @@ func (s *controllerService) ValidateVolumeCapabilities(pctx lctx.Context, preq *
 }
 
 func (s *controllerService) ControllerGetCapabilities(ctx lctx.Context, req *lcsi.ControllerGetCapabilitiesRequest) (*lcsi.ControllerGetCapabilitiesResponse, error) {
-	llog.V(4).InfoS("[INFO] - ControllerGetCapabilities: Called", "request", *req)
+	llog.V(4).InfoS("[INFO] - ControllerGetCapabilities: Called", "request", req)
 	var caps []*lcsi.ControllerServiceCapability
 	for _, capa := range controllerCaps {
 		c := &lcsi.ControllerServiceCapability{
@@ -996,7 +999,7 @@ func (s *controllerService) ControllerGetCapabilities(ctx lctx.Context, req *lcs
 }
 
 func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi.ControllerExpandVolumeRequest) (*lcsi.ControllerExpandVolumeResponse, error) {
-	llog.V(4).InfoS("[INFO] - ControllerExpandVolume: Called", "request", *preq)
+	llog.V(4).InfoS("[INFO] - ControllerExpandVolume: Called", "request", preq)
 
 	volumeID := preq.GetVolumeId()
 	if volumeID == "" {
@@ -1063,7 +1066,7 @@ func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi
 }
 
 func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.ControllerModifyVolumeRequest) (*lcsi.ControllerModifyVolumeResponse, error) {
-	llog.V(4).InfoS("ControllerModifyVolume: called", "preq", *preq)
+	llog.V(4).InfoS("ControllerModifyVolume: called", "preq", preq)
 
 	volumeID := preq.GetVolumeId()
 	if volumeID == "" {
@@ -1134,12 +1137,12 @@ func (s *controllerService) GetCSIDriverModificationCapability(_ lctx.Context, _
 }
 
 func (s *controllerService) ControllerGetVolume(_ lctx.Context, preq *lcsi.ControllerGetVolumeRequest) (*lcsi.ControllerGetVolumeResponse, error) {
-	llog.V(4).InfoS("ControllerGetVolume: called", "preq", *preq)
+	llog.V(4).InfoS("ControllerGetVolume: called", "preq", preq)
 	return nil, ErrNotImplemented("ControllerGetVolume")
 }
 
 func (s *controllerService) ListVolumes(ctx lctx.Context, req *lcsi.ListVolumesRequest) (*lcsi.ListVolumesResponse, error) {
-	llog.V(4).InfoS("ListVolumes: called", "args", *req)
+	llog.V(4).InfoS("ListVolumes: called", "args", req)
 	return nil, ErrNotImplemented("ListVolumes")
 }
 
