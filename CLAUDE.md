@@ -30,7 +30,9 @@ repo (`knowledge/`, `AGENTS.md`). Management farms are read-only for agents.
   classification, `ratelimit.go`, `metacache.go`, `project_scope.go`, `metadata*.go`; `entity/` holds API models.
 - `pkg/k8s/`: Kubernetes client and event recorder. `pkg/metrics/`: metric names and help strings.
   `pkg/mounter/`, `pkg/util/`: small helpers.
-- `.github/workflows/ci.yml`: the PR gate (build, vet, `make unit`, lint on new issues).
+- `.gitlab-ci.yml`: GitLab CI of the main line. Merge requests run the checks (gofmt, build, vet, `make unit`,
+  `make lint` on new code, govulncheck, MR title); `.gitlab/ci/security.yml` holds the release-tag security scans.
+  The `develop` branch keeps its own `.gitlab-ci.yml` for dev images.
 
 ## Sensitive areas (review carefully, cover with tests)
 - Detach and delete paths: `pkg/cloud/cloud.go` (`DetachVolume`, `DeleteVolume`, `DeleteSnapshot`),
@@ -42,11 +44,17 @@ repo (`knowledge/`, `AGENTS.md`). Management farms are read-only for agents.
   extra retries or calls can starve every other tenant workload.
 - `pkg/metrics/names.go`: published metric names (`vks_csi_*`) are consumed by dashboards and alerts; do not
   rename them casually.
-- `cmd/hooks/prestop.go` and `Dockerfile`/`.github/workflows/`: node drain and the image/release pipeline.
+- `cmd/hooks/prestop.go` and `Dockerfile`/`.gitlab-ci.yml`/`release.config.cjs`: node drain and the image/release
+  pipeline.
 - The Helm chart, RBAC and sidecar versions are not in this repo; a flag or RPC change here may need a matching
   change in the chart.
 
 ## Conventions
 - English only for code, comments, docs, commit and PR text.
 - Run `make verify-fast` before finishing a change or opening a PR.
+- Commits and MR titles follow Conventional Commits: the manual `release` job on main runs semantic-release, which
+  picks the next version from them (feat -> minor; fix, perf, build -> patch; `!` -> major) and tags `vX.Y.Z`.
+  The tag pipeline runs the security gate, then the manual `build-prod` pushes
+  `vcr.vngcloud.vn/81-vks-public/vngcloud-blockstorage-csi-driver:vX.Y.Z` and the same image to the HAN registry.
+  The Helm chart (vks-helm-charts) pins this tag as its appVersion.
 - Never run tests or tools that call real cloud APIs or a cluster; unit tests use in-package fakes.
