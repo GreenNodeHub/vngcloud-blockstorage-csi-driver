@@ -166,9 +166,11 @@ build-prod:
   services:
     - name: docker:${DOCKER_VERSION}-dind
       alias: docker
-      # Plain TCP (DOCKER_TLS_CERTDIR=""), bound to loopback: the job containers share the pod network namespace,
-      # so nothing else on the runner cluster can reach this privileged daemon.
-      command: ["--tls=false", "--host=tcp://127.0.0.1:2375"]
+      # Plain TCP, bound to loopback: the job containers share the pod network namespace, so nothing else on the
+      # runner cluster can reach this privileged daemon. The command starts with "dockerd": when it starts with a
+      # flag, the image entrypoint prepends its own --host=tcp://0.0.0.0:2375 and the loopback bind fails on the
+      # same port (the v1.6.0 build-prod died on "Cannot connect to the Docker daemon").
+      command: ["dockerd", "--host=tcp://127.0.0.1:2375", "--tls=false"]
   needs:
     - build-vet
     - test
