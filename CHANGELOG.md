@@ -1,3 +1,10 @@
+## [1.6.1](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.0...v1.6.1) (2026-11-12)
+
+### Bug Fixes
+
+* **ci:** start dind with dockerd so build-prod can reach it on loopback ([!6](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/6), Tran Van Ty, [ecadefd](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/ecadefdbd7c4c2bda2605ac4860747b6ca7cb550))
+  With a flag as the first argument the dind entrypoint adds its default --host=tcp://0.0.0.0:2375, so the extra --host=tcp://127.0.0.1:2375 cannot bind and build-prod for v1.6.0 never reached the daemon. Starting the command with dockerd skips the defaults (same as the agentic repos on this runner).
+
 ## [1.6.0](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.5.2...v1.6.0) (2026-11-12)
 
 ### Features
