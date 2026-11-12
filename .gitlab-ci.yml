@@ -33,7 +33,8 @@
 #                                     Protected, inherited from the vks/system-services group; pull-only account
 #                                     used by the image scan on release tags
 #   SO_API_TOKEN                      SecObserve API token (inherited from the vks group), release tags only
-#   RELEASE_TOKEN                     Protected, inherited from the vks/system-services group: access token
+#   RELEASE_TOKEN                     Protected, environment scope "release" (only the release job sees it),
+#                                     inherited from the vks/system-services group: access token
 #                                     (Maintainer, api + write_repository) of the release bot. It pushes the
 #                                     release commit to main (protected branch) and creates the tag. The bot user
 #                                     triggers the tag pipeline, which loads devsecops/security-ci, so the bot
@@ -165,7 +166,9 @@ build-prod:
   services:
     - name: docker:${DOCKER_VERSION}-dind
       alias: docker
-      command: ["--tls=false"]   # plain TCP on 2375 (DOCKER_TLS_CERTDIR=""); recent dockerd wants it explicit
+      # Plain TCP (DOCKER_TLS_CERTDIR=""), bound to loopback: the job containers share the pod network namespace,
+      # so nothing else on the runner cluster can reach this privileged daemon.
+      command: ["--tls=false", "--host=tcp://127.0.0.1:2375"]
   needs:
     - build-vet
     - test
@@ -183,7 +186,7 @@ build-prod:
   variables:
     # Kubernetes executor: the dind service does not share /certs with the build container,
     # so talk to it without TLS. Both containers live in the same pod. Job level, so scanners do not see it.
-    DOCKER_HOST: tcp://docker:2375
+    DOCKER_HOST: tcp://127.0.0.1:2375
     DOCKER_TLS_CERTDIR: ""
   before_script:
     # wait for the dind service; it fails to start if the runner is not privileged
@@ -193,16 +196,31 @@ build-prod:
     - test -n "$VCR_HAN_REGISTRY" && test -n "$VCR_HAN_USER" && test -n "$VCR_HAN_PASSWORD" || { echo "VCR_HAN_REGISTRY / VCR_HAN_USER / VCR_HAN_PASSWORD not set (Protected, scope production)"; exit 1; }
   script:
     - export TAG="$CI_COMMIT_TAG"
+    # Check both logins before building, so wrong credentials fail before anything reaches either region. Each
+    # push logs in again: the two regions may share a registry host with different accounts.
+    - |
+      login() { echo "$3" | docker login -u "$2" --password-stdin "${1%%/*}" || { echo "login to ${1%%/*} failed"; exit 1; }; }
+      login "$HCM_REGISTRY_PROJECT" "$VCR_PROD_USER" "$VCR_PROD_PASSWORD"
+      docker logout "${HCM_REGISTRY_PROJECT%%/*}"
+      login "$VCR_HAN_REGISTRY" "$VCR_HAN_USER" "$VCR_HAN_PASSWORD"
+      docker logout "${VCR_HAN_REGISTRY%%/*}"
     - docker build --platform linux/amd64 --build-arg VERSION="$TAG" -t "local/$IMAGE_NAME:$TAG" .
-    # Push HCM first: the chart default and the image scan point there. One push per region, each with its own login.
+    # Push HCM first: the chart default and the image scan point there. A region that already has the tag (a
+    # retried job) is skipped: a rebuild is not byte-identical, and overwriting a released tag would leave nodes
+    # on different images under the same name.
     - |
       push() {   # push <registry/project> <user> <password>
-        echo "$3" | docker login -u "$2" --password-stdin "${1%%/*}"
-        docker tag "local/$IMAGE_NAME:$TAG" "$1/$IMAGE_NAME:$TAG"
-        docker push "$1/$IMAGE_NAME:$TAG"
-        digest=$(docker image inspect "$1/$IMAGE_NAME:$TAG" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^$1/$IMAGE_NAME@" | head -n1)
-        echo "$1/$IMAGE_NAME:$TAG" >> images.txt
-        if [ -n "$digest" ]; then echo "$digest" >> images.txt; else echo "warning: no digest for $1/$IMAGE_NAME:$TAG"; fi
+        ref="$1/$IMAGE_NAME:$TAG"
+        login "$1" "$2" "$3"
+        if docker manifest inspect "$ref" >/dev/null 2>&1; then
+          echo "$ref already exists: not overwritten" | tee -a images.txt
+        else
+          docker tag "local/$IMAGE_NAME:$TAG" "$ref"
+          docker push "$ref"
+          digest=$(docker image inspect "$ref" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^$1/$IMAGE_NAME@" | head -n1 || true)
+          echo "$ref" >> images.txt
+          if [ -n "$digest" ]; then echo "$digest" >> images.txt; else echo "warning: no digest for $ref"; fi
+        fi
         docker logout "${1%%/*}"
       }
       : > images.txt
@@ -232,6 +250,11 @@ release:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
       when: manual
       allow_failure: true   # an unreleased main pipeline stays green instead of "blocked"
+  # Same as vks-api-server: scope RELEASE_TOKEN to the "release" environment and only this job reads it (the tag
+  # pipeline's scanners run third-party templates and images). "prepare" records no deployment.
+  environment:
+    name: release
+    action: prepare
   variables:
     GIT_DEPTH: 0
     # CI_SERVER_URL is http:// on this instance and API POSTs get 308 to https: point the plugin at https.

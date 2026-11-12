@@ -104,7 +104,7 @@ security_gate:
     - job: sec_osv_sync
       artifacts: false
 
-# Scans the amd64 image build-prod pushed (the arm64 one carries the same Go binary deps), with a pull-only
+# Scans the linux/amd64 image build-prod pushed to HCM, with a pull-only
 # account: the scanner never gets the push credentials.
 sec_trivy_image:
   extends: .trivy_image

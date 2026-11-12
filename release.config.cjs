@@ -75,6 +75,8 @@ function finalizeContext(context) {
 module.exports = {
   // One line for every farm (the same image runs on the old and the new platform): released from main only.
   branches: ['main'],
+  // https, not the runner's http:// origin: @semantic-release/git pushes with RELEASE_TOKEN in this URL.
+  repositoryUrl: `https://${process.env.CI_SERVER_HOST}/${process.env.CI_PROJECT_PATH}.git`,
   tagFormat: 'v${version}',
   plugins: [
     ['@semantic-release/commit-analyzer', {
