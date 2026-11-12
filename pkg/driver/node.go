@@ -38,6 +38,9 @@ type JSONPatch struct {
 
 // nodeService represents the node service of CSI driver
 type nodeService struct {
+	// Answers Unimplemented for node RPCs this driver does not serve (required by CSI spec >= v1.10 bindings).
+	lcsi.UnimplementedNodeServer
+
 	metadata         lscloud.MetadataService
 	mounter          Mounter
 	deviceIdentifier DeviceIdentifier
@@ -46,7 +49,7 @@ type nodeService struct {
 }
 
 func (s *nodeService) NodeStageVolume(_ lctx.Context, preq *lcsi.NodeStageVolumeRequest) (*lcsi.NodeStageVolumeResponse, error) {
-	klog.V(4).InfoS("NodeStageVolume: called", "preq", *preq)
+	klog.V(4).InfoS("NodeStageVolume: called", "preq", preq)
 
 	volumeID := preq.GetVolumeId()
 	if len(volumeID) == 0 {
@@ -224,7 +227,7 @@ func (s *nodeService) NodeStageVolume(_ lctx.Context, preq *lcsi.NodeStageVolume
 }
 
 func (s *nodeService) NodeUnstageVolume(ctx lctx.Context, preq *lcsi.NodeUnstageVolumeRequest) (*lcsi.NodeUnstageVolumeResponse, error) {
-	klog.V(4).InfoS("NodeUnstageVolume: called", "preq", *preq)
+	klog.V(4).InfoS("NodeUnstageVolume: called", "preq", preq)
 	volumeID := preq.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, ErrVolumeIDNotProvided
@@ -274,7 +277,7 @@ func (s *nodeService) NodeUnstageVolume(ctx lctx.Context, preq *lcsi.NodeUnstage
 }
 
 func (s *nodeService) NodePublishVolume(_ lctx.Context, preq *lcsi.NodePublishVolumeRequest) (*lcsi.NodePublishVolumeResponse, error) {
-	klog.V(4).InfoS("NodePublishVolume: called", "preq", *preq)
+	klog.V(4).InfoS("NodePublishVolume: called", "preq", preq)
 	volumeID := preq.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, ErrVolumeIDNotProvided
@@ -327,7 +330,7 @@ func (s *nodeService) NodePublishVolume(_ lctx.Context, preq *lcsi.NodePublishVo
 }
 
 func (s *nodeService) NodeUnpublishVolume(pctx lctx.Context, preq *lcsi.NodeUnpublishVolumeRequest) (*lcsi.NodeUnpublishVolumeResponse, error) {
-	klog.V(4).InfoS("NodeUnpublishVolume: called", "args", *preq)
+	klog.V(4).InfoS("NodeUnpublishVolume: called", "args", preq)
 	volumeID := preq.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, ErrVolumeIDNotProvided
@@ -355,7 +358,7 @@ func (s *nodeService) NodeUnpublishVolume(pctx lctx.Context, preq *lcsi.NodeUnpu
 }
 
 func (s *nodeService) NodeGetVolumeStats(_ lctx.Context, preq *lcsi.NodeGetVolumeStatsRequest) (*lcsi.NodeGetVolumeStatsResponse, error) {
-	klog.V(4).InfoS("NodeGetVolumeStats: called", "preq", *preq)
+	klog.V(4).InfoS("NodeGetVolumeStats: called", "preq", preq)
 
 	if len(preq.GetVolumeId()) == 0 {
 		return nil, ErrVolumeIDNotProvided
@@ -418,7 +421,7 @@ func (s *nodeService) NodeGetVolumeStats(_ lctx.Context, preq *lcsi.NodeGetVolum
 }
 
 func (s *nodeService) NodeExpandVolume(_ lctx.Context, preq *lcsi.NodeExpandVolumeRequest) (*lcsi.NodeExpandVolumeResponse, error) {
-	klog.V(4).InfoS("NodeExpandVolume: called", "preq", *preq)
+	klog.V(4).InfoS("NodeExpandVolume: called", "preq", preq)
 	volumeID := preq.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, ErrVolumeIDNotProvided
@@ -489,7 +492,7 @@ func (s *nodeService) NodeExpandVolume(_ lctx.Context, preq *lcsi.NodeExpandVolu
 }
 
 func (s *nodeService) NodeGetCapabilities(_ lctx.Context, req *lcsi.NodeGetCapabilitiesRequest) (*lcsi.NodeGetCapabilitiesResponse, error) {
-	klog.V(4).InfoS("NodeGetCapabilities: called", "args", *req)
+	klog.V(4).InfoS("NodeGetCapabilities: called", "args", req)
 	var caps []*lcsi.NodeServiceCapability
 	for _, capa := range nodeCaps {
 		c := &lcsi.NodeServiceCapability{

@@ -1,0 +1,278 @@
+# GitLab CI for the main line of vngcloud-blockstorage-csi-driver.
+#
+# Replaces the GitHub workflows of main (.github/workflows/{ci,release,build_prod,build_dev,pr-title}.yml):
+#   merge request      -> checks: gofmt + build + vet, unit tests (make unit), lint on new code, govulncheck, MR title
+#   push to main       -> checks; "release" is manual (same model as vks-api-server): semantic-release reads the
+#                         Conventional Commits since the last tag (feat -> minor, fix/perf/build -> patch,
+#                         "!"/BREAKING CHANGE -> major), commits CHANGELOG.md to main, tags vX.Y.Z and creates the
+#                         GitLab release (config and release-note format: release.config.cjs)
+#   tag vX.Y.Z         -> checks + security scans and the SecObserve gate (.gitlab/ci/security.yml);
+#                         "build-prod" is manual (the approval step), needs the gate, builds the image once and
+#                         pushes it to both regions with the git tag as the image tag:
+#                           HCM  vcr.vngcloud.vn/81-vks-public/vngcloud-blockstorage-csi-driver:vX.Y.Z
+#                           HAN  $VCR_HAN_REGISTRY/vngcloud-blockstorage-csi-driver:vX.Y.Z
+#                         Same paths and single linux/amd64 image as the GitHub build_prod.yml, so the Helm chart
+#                         (image.repository + v{appVersion}) needs no change.
+# Other branch pushes create no pipeline (their checks run in the MR pipeline), so nothing runs twice.
+# The develop branch keeps its own .gitlab-ci.yml (dev images on "[build]" commits).
+#
+# The build needs no credentials for Go modules: every dependency is public and the Dockerfile downloads them
+# through proxy.golang.org. The image version goes into the binary through the VERSION build arg (the Makefile
+# LDFLAGS); it must start with vN.N.N or k8s.io/component-base panics at startup, which the tag rule guarantees.
+#
+# Security scans (devsecops/security-ci + SecObserve) belong to the production flow only: the file is included
+# for release tags, so the private template project is never needed for MR or main pipelines.
+#
+# Required CI/CD variables (Settings > CI/CD > Variables). Protected variables only reach protected refs: main
+# is protected, protect tags v* as well.
+#   VCR_PROD_USER, VCR_PROD_PASSWORD  push to vcr.vngcloud.vn/81-vks-public; Protected, masked, environment
+#                                     scope "production" so only build-prod sees them (not the scanners)
+#   VCR_HAN_REGISTRY                  HAN registry and project, "<host>/<project>"; Protected, scope "production"
+#   VCR_HAN_USER, VCR_HAN_PASSWORD    push to $VCR_HAN_REGISTRY; Protected, masked, scope "production"
+#   VCR_PROD_PULL_USER, VCR_PROD_PULL_PASSWORD
+#                                     Protected, inherited from the vks/system-services group; pull-only account
+#                                     used by the image scan on release tags
+#   SO_API_TOKEN                      SecObserve API token (inherited from the vks group), release tags only
+#   RELEASE_TOKEN                     Protected, environment scope "release" (only the release job sees it),
+#                                     inherited from the vks/system-services group: access token
+#                                     (Maintainer, api + write_repository) of the release bot. It pushes the
+#                                     release commit to main (protected branch) and creates the tag. The bot user
+#                                     triggers the tag pipeline, which loads devsecops/security-ci, so the bot
+#                                     needs Reporter there or GitLab refuses to create that pipeline.
+
+include:
+  # Security scans and the SecObserve gate: production (release tag) pipelines only.
+  - local: .gitlab/ci/security.yml
+    rules:
+      - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+default:
+  tags: [vks-runner-k8s-ci]       # k8s runner #97 (project runner); it does not pick up untagged jobs
+
+stages:
+  - check
+  - scan            # release tags only (.gitlab/ci/security.yml)
+  - security_gate   # release tags only
+  - build
+  - image_scan      # release tags only
+  - release         # main only, manual
+
+variables:
+  GO_VERSION: "1.26.11"           # the go.mod toolchain and the Dockerfile GOLANG_IMAGE
+  DOCKER_VERSION: "29.9.1"
+  IMAGE_NAME: vngcloud-blockstorage-csi-driver
+  HCM_REGISTRY_PROJECT: vcr.vngcloud.vn/81-vks-public
+
+# ---------------------------------------------------------------- check (all pipelines)
+.go:
+  stage: check
+  image: docker.io/library/golang:${GO_VERSION}   # debian: bash, git, make
+  needs: []
+  variables:
+    GOTOOLCHAIN: local            # an image older than go.mod fails here instead of downloading another Go
+    GO_MEMLIMIT: "2GiB"
+  before_script:
+    # Pods run without a memory limit (BestEffort), so the node OOM killer picks them first when the node fills
+    # up. Soft-cap the Go heap: 85% of the pod limit if any, else GO_MEMLIMIT.
+    - |
+      lim=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo max)
+      case "$lim" in max|''|*[!0-9]*) export GOMEMLIMIT="$GO_MEMLIMIT" ;; *) export GOMEMLIMIT=$((lim / 100 * 85)) ;; esac
+      echo "pod memory limit: $lim, GOMEMLIMIT=$GOMEMLIMIT"
+
+build-vet:
+  extends: .go
+  script:
+    - test -z "$(gofmt -l cmd pkg)" || { gofmt -l cmd pkg; echo "gofmt needed"; exit 1; }
+    - go build ./...
+    - go vet ./...
+
+# Same package set as the GitHub ci.yml: make unit skips the sanity/tests packages (they need external deps).
+test:
+  extends: .go
+  script:
+    - make unit
+
+# golangci-lint on the code the MR changes (the base carries findings older than the MR). make lint installs the
+# pinned linter with this image's Go, which is what lets it read a Go 1.26 module.
+lint:
+  extends: .go
+  variables:
+    GIT_DEPTH: 0
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - |
+      base="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      if [ -z "$base" ]; then   # empty on some first MR pipelines; never lint the whole tree by accident
+        git fetch --quiet origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+        base=$(git merge-base FETCH_HEAD HEAD)
+      fi
+      make lint LINT_BASE="$base"
+
+# Blocking: a reachable vulnerability fails the pipeline. Fix it by bumping the module or GO_VERSION (with go.mod
+# and the Dockerfile builder image).
+# GOVULN_ALLOW lists the IDs that have no fixed version and do not apply to this driver; each needs a reason:
+#   GO-2025-3547  k8s.io/kubernetes: kube-apiserver race condition (the driver runs no apiserver)
+#   GO-2025-3521  k8s.io/kubernetes: gitRepo volume plugin in the kubelet (the driver mounts no gitRepo volumes)
+# Remove an entry once a fixed k8s.io/kubernetes is available and bumped.
+govulncheck:
+  extends: .go
+  variables:
+    GOVULN_ALLOW: "GO-2025-3547|GO-2025-3521"
+  script:
+    - |
+      # go install + the binary, not go run: go run turns govulncheck's exit 3 into exit 1
+      go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      rc=0
+      "$(go env GOPATH)/bin/govulncheck" ./... > govulncheck.txt 2>&1 || rc=$?
+      cat govulncheck.txt
+      case "$rc" in
+        0) exit 0 ;;
+        3) ;;   # vulnerabilities found: check them against the allow list below
+        *) echo "govulncheck failed to run (exit $rc)"; exit "$rc" ;;
+      esac
+      ids=$(grep -oE '^Vulnerability #[0-9]+: GO-[0-9]+-[0-9]+' govulncheck.txt | awk '{print $3}')
+      test -n "$ids" || { echo "govulncheck exit 3 but no vulnerability ID in its output"; exit 1; }
+      blocked=$(echo "$ids" | grep -vxE "$GOVULN_ALLOW" || true)
+      test -z "$blocked" || { echo "reachable vulnerabilities not on GOVULN_ALLOW:"; echo "$blocked"; exit 1; }
+      echo "only allowed vulnerabilities remain: $(echo $ids)"
+
+# Conventional Commits MR title.
+mr-title:
+  stage: check
+  image: docker.io/library/alpine:3.24
+  needs: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    # GitLab prefixes draft MRs with "Draft:"; a title edit does not start a pipeline, retry this job after one.
+    - |
+      title=$(echo "$CI_MERGE_REQUEST_TITLE" | sed -E 's/^(Draft:|\[Draft\]|\(Draft\))[[:space:]]*//')
+      echo "$title" | grep -qE '^(feat|fix|docs|chore|refactor|test|ci|perf|style|revert|build)(\([^)]+\))?!?: .+' \
+        || { echo "MR title must follow Conventional Commits, e.g. 'fix(driver): ...': $CI_MERGE_REQUEST_TITLE"; exit 1; }
+
+# ---------------------------------------------------------------- build + push (release tags, manual)
+# build_prod.yml: manual run = the approval step; needs the SecObserve gate. One linux/amd64 build, pushed to HCM
+# and HAN under the git tag.
+build-prod:
+  stage: build
+  image: docker:${DOCKER_VERSION}
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+      # Plain TCP (DOCKER_TLS_CERTDIR=""), bound to loopback: the job containers share the pod network namespace,
+      # so nothing else on the runner cluster can reach this privileged daemon.
+      command: ["--tls=false", "--host=tcp://127.0.0.1:2375"]
+  needs:
+    - build-vet
+    - test
+    - govulncheck
+    # Defined in .gitlab/ci/security.yml, which is only included for release tags. GitLab checks needs on the
+    # whole file, so "optional" keeps the other pipelines valid; on a release tag (same regex as the include)
+    # the gate exists and build-prod waits for it.
+    - job: security_gate
+      optional: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      when: manual
+  environment:
+    name: production
+  variables:
+    # Kubernetes executor: the dind service does not share /certs with the build container,
+    # so talk to it without TLS. Both containers live in the same pod. Job level, so scanners do not see it.
+    DOCKER_HOST: tcp://127.0.0.1:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    # wait for the dind service; it fails to start if the runner is not privileged
+    - for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
+    - docker info >/dev/null || { echo "dind not reachable - runner needs privileged = true"; exit 1; }
+    - test -n "$VCR_PROD_USER" && test -n "$VCR_PROD_PASSWORD" || { echo "VCR_PROD_USER / VCR_PROD_PASSWORD not set (Protected, scope production)"; exit 1; }
+    - test -n "$VCR_HAN_REGISTRY" && test -n "$VCR_HAN_USER" && test -n "$VCR_HAN_PASSWORD" || { echo "VCR_HAN_REGISTRY / VCR_HAN_USER / VCR_HAN_PASSWORD not set (Protected, scope production)"; exit 1; }
+  script:
+    - export TAG="$CI_COMMIT_TAG"
+    # Check both logins before building, so wrong credentials fail before anything reaches either region. Each
+    # push logs in again: the two regions may share a registry host with different accounts.
+    - |
+      login() { echo "$3" | docker login -u "$2" --password-stdin "${1%%/*}" || { echo "login to ${1%%/*} failed"; exit 1; }; }
+      login "$HCM_REGISTRY_PROJECT" "$VCR_PROD_USER" "$VCR_PROD_PASSWORD"
+      docker logout "${HCM_REGISTRY_PROJECT%%/*}"
+      login "$VCR_HAN_REGISTRY" "$VCR_HAN_USER" "$VCR_HAN_PASSWORD"
+      docker logout "${VCR_HAN_REGISTRY%%/*}"
+    - docker build --platform linux/amd64 --build-arg VERSION="$TAG" -t "local/$IMAGE_NAME:$TAG" .
+    # Push HCM first: the chart default and the image scan point there. A region that already has the tag (a
+    # retried job) is skipped: a rebuild is not byte-identical, and overwriting a released tag would leave nodes
+    # on different images under the same name.
+    - |
+      push() {   # push <registry/project> <user> <password>
+        ref="$1/$IMAGE_NAME:$TAG"
+        login "$1" "$2" "$3"
+        if docker manifest inspect "$ref" >/dev/null 2>&1; then
+          echo "$ref already exists: not overwritten" | tee -a images.txt
+        else
+          docker tag "local/$IMAGE_NAME:$TAG" "$ref"
+          docker push "$ref"
+          digest=$(docker image inspect "$ref" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^$1/$IMAGE_NAME@" | head -n1 || true)
+          echo "$ref" >> images.txt
+          if [ -n "$digest" ]; then echo "$digest" >> images.txt; else echo "warning: no digest for $ref"; fi
+        fi
+        docker logout "${1%%/*}"
+      }
+      : > images.txt
+      push "$HCM_REGISTRY_PROJECT" "$VCR_PROD_USER" "$VCR_PROD_PASSWORD"
+      push "$VCR_HAN_REGISTRY" "$VCR_HAN_USER" "$VCR_HAN_PASSWORD"
+    # Image summary (GitHub used $GITHUB_STEP_SUMMARY): one copyable reference per line in the log, images.txt as
+    # an artifact.
+    - |
+      printf '\033[0Ksection_start:%s:images\r\033[0KImages\n' "$(date +%s)"
+      cat images.txt
+      printf '\033[0Ksection_end:%s:images\r\033[0K\n' "$(date +%s)"
+    # HCM image for sec_trivy_image
+    - echo "SCAN_IMAGE=$HCM_REGISTRY_PROJECT/$IMAGE_NAME:$TAG" > build.env
+  artifacts:
+    paths: [images.txt]
+    reports:
+      dotenv: build.env
+
+# ---------------------------------------------------------------- release (main, manual)
+# A manual run is the "cut a release" step. Conventional Commits since the last tag decide the version; nothing
+# releasable -> the job succeeds without a release. The new tag starts the build-prod pipeline.
+release:
+  stage: release
+  image: docker.io/library/node:24.22.0   # debian: has git
+  needs: [build-vet, test, govulncheck]   # the security gate runs in the tag pipeline this job starts
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+      when: manual
+      allow_failure: true   # an unreleased main pipeline stays green instead of "blocked"
+  # Same as vks-api-server: scope RELEASE_TOKEN to the "release" environment and only this job reads it (the tag
+  # pipeline's scanners run third-party templates and images). "prepare" records no deployment.
+  environment:
+    name: release
+    action: prepare
+  variables:
+    GIT_DEPTH: 0
+    # CI_SERVER_URL is http:// on this instance and API POSTs get 308 to https: point the plugin at https.
+    # In GitLab CI @semantic-release/gitlab only uses GITLAB_URL together with GITLAB_PREFIX; without it the API
+    # URL falls back to CI_API_V4_URL (http://).
+    GITLAB_URL: "https://${CI_SERVER_HOST}"
+    GITLAB_PREFIX: "/api/v4"
+  script:
+    - test -n "$RELEASE_TOKEN" || { echo "RELEASE_TOKEN is not set (Protected variable, main only)"; exit 1; }
+    # @semantic-release/gitlab reads GL_TOKEN/GITLAB_TOKEN; the project GITLAB_TOKEN variable is a read token
+    - export GL_TOKEN="$RELEASE_TOKEN" GITLAB_TOKEN="$RELEASE_TOKEN"
+    # conventionalcommits preset: "!" means major (the default angular preset ignores it); 10.x needs a newer
+    # changelog writer than release-notes-generator ships, so stay on 9.x
+    - >
+      npx --yes
+      -p semantic-release@25.0.9
+      -p @semantic-release/gitlab@13.3.3
+      -p @semantic-release/changelog@7.0.0
+      -p @semantic-release/git@11.0.1
+      -p conventional-changelog-conventionalcommits@9.3.1
+      semantic-release

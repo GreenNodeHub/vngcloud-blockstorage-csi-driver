@@ -67,7 +67,7 @@ $(BUILD_CMDS): $(SOURCES)
 
 test: unit functional
 
-# Same version as CI (.github/workflows/ci.yml). The .golangci.yml here is in
+# Same version as CI (the lint job in .gitlab-ci.yml runs make lint). The .golangci.yml here is in
 # v2 config format and CANNOT be read by golangci-lint v1.x.
 check: work
 	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 run ./...
@@ -83,7 +83,7 @@ fmt: check
 vet: check
 
 # Pinned golangci-lint, installed into ./bin (never system-wide). Keep the
-# version in sync with .github/workflows/ci.yml and the `check` target above.
+# version in sync with the `check` target above (CI runs make lint).
 LOCALBIN ?= $(CURDIR)/bin
 GOLANGCI_LINT_VERSION ?= v2.12.2
 GOLANGCI_LINT := $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)

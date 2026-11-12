@@ -29,6 +29,8 @@ const (
 type Driver struct {
 	controllerService
 	nodeService
+	// Answers Unimplemented for identity RPCs Driver does not serve (required by CSI spec >= v1.10 bindings).
+	csi.UnimplementedIdentityServer
 
 	srv     *grpc.Server
 	options *DriverOptions

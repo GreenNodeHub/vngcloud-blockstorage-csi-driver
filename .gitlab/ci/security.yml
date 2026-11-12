@@ -1,0 +1,121 @@
+# Security scans for release tags only: .gitlab-ci.yml includes this file with a release-tag rule, so merge
+# requests, develop, main and manual pipelines never load devsecops/security-ci.
+#
+# devsecops/security-ci templates, results uploaded to SecObserve (https://secobserve.vngcloud.tech),
+# Product Group "Portal", product "$CI_PROJECT_NAME". The project is private: whoever pushes the release tag
+# (or the bot that creates it) needs Reporter on it, otherwise GitLab does not create the tag pipeline.
+#
+# Order in the tag pipeline:
+#   static scans + OSV sync -> security_gate (blocking) -> build-prod (manual, needs the gate)
+#   -> sec_trivy_image on the pushed image (uploaded to SecObserve; it cannot block, the image is pushed)
+
+include:
+  - project: "devsecops/security-ci"
+    ref: main   # TODO: pin a tag or sha once we can read the project
+    file:
+      - "templates/prepare_product.yml"
+      - "templates/prepare_security.yml"
+      - "templates/SAST/semgrep.yml"
+      - "templates/SAST/kics.yml"
+      - "templates/secrets/gitleaks.yml"
+      - "templates/SCA/trivy_filesystem.yml"
+      - "templates/SCA/trivy_image.yml"
+      - "templates/scan_osv.yml"
+      - "templates/check_security_gate.yml"
+
+variables:
+  SO_API_BASE_URL: "https://secobserve.vngcloud.tech"
+  # TODO: pin these images once we can read hub-cls.
+  SCANNER_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/scanners:latest"
+  LINGUIST_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/github-linguist:latest"
+  SO_PRODUCT_NAME: "$CI_PROJECT_NAME"
+  # The gate template only accepts main/master. A release tag is cut from main, so its findings are filed there.
+  SO_BRANCH_NAME: "main"
+
+# Create/reuse the Product in Product Group Portal, pin SO_PRODUCT_NAME via dotenv.
+prepare_product:
+  extends: .prepare_product
+  stage: check
+  variables:
+    # Job level on purpose: the template sets SO_PRODUCT_GROUP_NAME=$CI_PROJECT_NAMESPACE there.
+    SO_PRODUCT_GROUP_NAME: "Portal"
+    SO_CREATE_PRODUCT_GROUP: "false"
+
+# Detect languages -> SEMGREP_RULES via dotenv (allow_failure in the template).
+languages_dection:
+  extends: .prepare_security
+  stage: check
+
+# Static scans on the checkout; they start with the pipeline, not after the Go checks.
+sec_semgrep:
+  extends: .semgrep
+  stage: scan
+  needs: [prepare_product, languages_dection]
+  variables:
+    TARGET: "."
+    REPORT_NAME: "semgrep.sarif"
+
+sec_kics:
+  extends: .kics
+  stage: scan
+  needs: [prepare_product]
+  variables:
+    TARGET: "."
+    REPORT_NAME: "kics.sarif"
+
+sec_gitleaks:
+  extends: .gitleaks
+  stage: scan
+  needs: [prepare_product]
+  variables:
+    TARGET: "."
+    REPORT_NAME: "gitleaks.sarif"
+    GITLEAKS_MODE: "dir"
+
+sec_trivy_fs:
+  extends: .trivy_filesystem
+  stage: scan
+  needs: [prepare_product]
+  variables:
+    TARGET: "."
+    REPORT_NAME: "trivy-fs.cdx.json"
+
+# Force SecObserve to scan the uploaded components now, so the gate reads fresh data.
+sec_osv_sync:
+  extends: .scan_osv
+  stage: security_gate
+  needs:
+    - job: prepare_product
+    - job: sec_trivy_fs
+      artifacts: false
+
+# Blocking gate (no allow_failure); build-prod needs it.
+security_gate:
+  extends: .check_security_gate
+  stage: security_gate
+  needs:
+    - job: prepare_product
+    - job: sec_semgrep
+      artifacts: false
+    - job: sec_kics
+      artifacts: false
+    - job: sec_gitleaks
+      artifacts: false
+    - job: sec_osv_sync
+      artifacts: false
+
+# Scans the linux/amd64 image build-prod pushed to HCM, with a pull-only
+# account: the scanner never gets the push credentials.
+sec_trivy_image:
+  extends: .trivy_image
+  stage: image_scan
+  needs:
+    - job: prepare_product
+    - job: build-prod   # waits for the manual approval
+  variables:
+    REPORT_NAME: "trivy-image.cdx.json"
+    TRIVY_USERNAME: "$VCR_PROD_PULL_USER"
+    TRIVY_PASSWORD: "$VCR_PROD_PULL_PASSWORD"
+  before_script:
+    - test -n "$SCAN_IMAGE" || { echo "build-prod did not pass SCAN_IMAGE"; exit 1; }
+    - export TARGET="$SCAN_IMAGE" SO_ORIGIN_DOCKER_IMAGE_NAME_TAG="$SCAN_IMAGE"
