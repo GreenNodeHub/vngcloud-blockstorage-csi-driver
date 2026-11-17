@@ -2,8 +2,9 @@
 # requests, develop, main and manual pipelines never load devsecops/security-ci.
 #
 # devsecops/security-ci templates, results uploaded to SecObserve (https://secobserve.vngcloud.tech),
-# Product Group "Portal", product "$CI_PROJECT_NAME". The project is private: whoever pushes the release tag
-# (or the bot that creates it) needs Reporter on it, otherwise GitLab does not create the tag pipeline.
+# Product Group "Portal", product "$CI_PROJECT_NAME". The project is private: whoever runs the tag pipeline
+# needs Reporter on it, otherwise GitLab does not create the pipeline. The release bot cannot get it, so its tag
+# push skips this file and the release job creates the tag pipeline as the person who ran it (.gitlab-ci.yml).
 #
 # Order in the tag pipeline:
 #   static scans + OSV sync -> security_gate (blocking) -> build-prod (manual, needs the gate)
