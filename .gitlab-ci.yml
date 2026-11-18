@@ -2,12 +2,17 @@
 #
 # Replaces the GitHub workflows of main (.github/workflows/{ci,release,build_prod,build_dev,pr-title}.yml):
 #   merge request      -> checks: gofmt + build + vet, unit tests (make unit), lint on new code, govulncheck, MR title
-#   push to main       -> checks; "release" is manual (same model as vks-api-server): semantic-release reads the
+#   push to main       -> checks. Two manual steps, in this order, when wanted (same model as
+#                         vngcloud-load-balancer-controller):
+#                         "security-scan" (in .gitlab/ci/security.yml) starts the security scans, the SecObserve
+#                         gate and scan-build - a linux/amd64 image under a v0.0.0-<ts>-<sha> tag, HCM only, so
+#                         SecObserve sees the current code without cutting a release;
+#                         "release" can only be run once the gate has passed: semantic-release reads the
 #                         Conventional Commits since the last tag (feat -> minor, fix/perf/build -> patch,
 #                         "!"/BREAKING CHANGE -> major), commits CHANGELOG.md to main, tags vX.Y.Z and creates the
 #                         GitLab release (config and release-note format: release.config.cjs)
-#   tag vX.Y.Z         -> checks + security scans and the SecObserve gate (.gitlab/ci/security.yml);
-#                         "build-prod" is manual (the approval step), needs the gate, builds the image once and
+#   tag vX.Y.Z         -> checks + the same scans and gate, automatically, on the tagged commit; "build-prod"
+#                         is manual (the approval step), needs the gate, builds the image once and
 #                         pushes it to both regions with the git tag as the image tag:
 #                           HCM  vcr.vngcloud.vn/81-vks-public/vngcloud-blockstorage-csi-driver:vX.Y.Z
 #                           HAN  $VCR_HAN_REGISTRY/vngcloud-blockstorage-csi-driver:vX.Y.Z
@@ -20,8 +25,11 @@
 # through proxy.golang.org. The image version goes into the binary through the VERSION build arg (the Makefile
 # LDFLAGS); it must start with vN.N.N or k8s.io/component-base panics at startup, which the tag rule guarantees.
 #
-# Security scans (devsecops/security-ci + SecObserve) belong to the production flow only: the file is included
-# for release tags, so the private template project is never needed for MR or main pipelines.
+# Security scans (devsecops/security-ci + SecObserve) belong to the release flow: the file is included for
+# release tags and for pushes to main (where the scans wait for the "security-scan" button), so the private
+# template project is never needed for MR, develop or manual pipelines. Whoever creates a main or tag pipeline
+# needs Reporter on devsecops/security-ci, otherwise GitLab cannot create it: the Maintainers who merge into
+# main, and the release bot. The groups vks and vks/system-services are invited to that project as Reporter.
 #
 # Required CI/CD variables (Settings > CI/CD > Variables). Protected variables only reach protected refs: main
 # is protected, protect tags v* as well.
@@ -39,19 +47,21 @@
 #                                     release commit to main (protected branch) and creates the tag.
 #
 # Who runs the tag pipeline: the tag pipeline loads devsecops/security-ci, a private project the release bot
-# cannot read (a group access token bot cannot be made a member of another group). A tag push by the bot
-# therefore creates no pipeline here (workflow rule below; the security include is skipped too, or GitLab would
-# fail on it first). Instead the release job creates the tag pipeline itself through the trigger API with
-# CI_JOB_TOKEN, so it runs as the person who started the release job. A tag pushed by a person still gets its
-# pipeline from the push as before.
+# cannot read (a group access token bot cannot be made a member of another group). A push by the bot (the
+# release commit to main, the tag) therefore skips the security include (first rule below) or GitLab would fail
+# on it; the bot's tag push creates no pipeline at all (workflow rule below). Instead the release job creates
+# the tag pipeline itself through the trigger API with CI_JOB_TOKEN, so it runs as the person who started the
+# release job. A tag pushed by a person still gets its pipeline from the push as before.
 
 include:
-  # Security scans and the SecObserve gate: production (release tag) pipelines only, never the bot's tag push.
+  # Security scans and the SecObserve gate: release tags, and pushes to main (the "security-scan" button);
+  # never the bot's pushes (the release commit to main, the tag).
   - local: .gitlab/ci/security.yml
     rules:
       - if: '$CI_PIPELINE_SOURCE == "push" && $GITLAB_USER_LOGIN =~ /^(group|project)_\d+_bot/'
         when: never
       - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+      - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
 
 workflow:
   rules:
@@ -67,10 +77,10 @@ default:
 
 stages:
   - check
-  - scan            # release tags only (.gitlab/ci/security.yml)
-  - security_gate   # release tags only
+  - scan            # release tags, and main after "security-scan" (.gitlab/ci/security.yml)
+  - security_gate   # release tags, and main after "security-scan"
   - build
-  - image_scan      # release tags only
+  - image_scan      # release tags, and main after "security-scan"
   - release         # main only, manual
 
 variables:
@@ -167,10 +177,9 @@ mr-title:
       echo "$title" | grep -qE '^(feat|fix|docs|chore|refactor|test|ci|perf|style|revert|build)(\([^)]+\))?!?: .+' \
         || { echo "MR title must follow Conventional Commits, e.g. 'fix(driver): ...': $CI_MERGE_REQUEST_TITLE"; exit 1; }
 
-# ---------------------------------------------------------------- build + push (release tags, manual)
-# build_prod.yml: manual run = the approval step; needs the SecObserve gate. One linux/amd64 build, pushed to HCM
-# and HAN under the git tag.
-build-prod:
+# ---------------------------------------------------------------- build + push (release tags / scans)
+# Shared docker-build setup (build-prod, scan-build): dind as a service, plain TCP on loopback.
+.docker-build:
   stage: build
   image: docker:${DOCKER_VERSION}
   services:
@@ -181,12 +190,22 @@ build-prod:
       # flag, the image entrypoint prepends its own --host=tcp://0.0.0.0:2375 and the loopback bind fails on the
       # same port (the v1.6.0 build-prod died on "Cannot connect to the Docker daemon").
       command: ["dockerd", "--host=tcp://127.0.0.1:2375", "--tls=false"]
+  variables:
+    # Kubernetes executor: the dind service does not share /certs with the build container,
+    # so talk to it without TLS. Both containers live in the same pod. Job level, so scanners do not see it.
+    DOCKER_HOST: tcp://127.0.0.1:2375
+    DOCKER_TLS_CERTDIR: ""
+
+# build_prod.yml: manual run = the approval step; needs the SecObserve gate. One linux/amd64 build, pushed to HCM
+# and HAN under the git tag.
+build-prod:
+  extends: .docker-build
   needs:
     - build-vet
     - test
     - govulncheck
-    # Defined in .gitlab/ci/security.yml, which is only included for release tags. GitLab checks needs on the
-    # whole file, so "optional" keeps the other pipelines valid; on a release tag (same regex as the include)
+    # Defined in .gitlab/ci/security.yml, which is included for release tags and pushes to main. GitLab checks
+    # needs on the whole file and the other pipelines do not load that file, hence "optional"; on a release tag
     # the gate exists and build-prod waits for it.
     - job: security_gate
       optional: true
@@ -195,11 +214,6 @@ build-prod:
       when: manual
   environment:
     name: production
-  variables:
-    # Kubernetes executor: the dind service does not share /certs with the build container,
-    # so talk to it without TLS. Both containers live in the same pod. Job level, so scanners do not see it.
-    DOCKER_HOST: tcp://127.0.0.1:2375
-    DOCKER_TLS_CERTDIR: ""
   before_script:
     # wait for the dind service; it fails to start if the runner is not privileged
     - for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
@@ -251,13 +265,63 @@ build-prod:
     reports:
       dotenv: build.env
 
+# ---------------------------------------------------------------- scan-build (main, after "security-scan")
+# Pressing "security-scan" on a main pipeline also builds the linux/amd64 image and pushes it to HCM under a
+# v0.0.0-<ts>-<sha> tag, so sec_trivy_image can scan it and SecObserve supersedes the "main" observations
+# without cutting a release (the LB flow scans the tree only: its image findings wait for the next release).
+# HCM only, and it does not wait for the gate: it must run while findings are still open (that is the point of
+# the scan); a broken build fails it on its own. To rescan HEAD, re-run the button in the latest main pipeline.
+scan-build:
+  extends: .docker-build
+  needs:
+    # The button (defined in .gitlab/ci/security.yml): nothing is built or pushed until someone starts a scan.
+    # optional: absent on release tags, where scan-build does not run either.
+    - job: security-scan
+      optional: true
+  rules:
+    # Not the release bot's push of the release commit: the security include is skipped for it (no button),
+    # and an image push on every release is not wanted.
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push" && $GITLAB_USER_LOGIN !~ /^(group|project)_\d+_bot/'
+  # Same as the release job: "prepare" records no deployment but reaches the production-scoped VCR_PROD_*.
+  environment:
+    name: production
+    action: prepare
+  before_script:
+    # wait for the dind service; it fails to start if the runner is not privileged
+    - for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
+    - docker info >/dev/null || { echo "dind not reachable - runner needs privileged = true"; exit 1; }
+    - test -n "$VCR_PROD_USER" && test -n "$VCR_PROD_PASSWORD" || { echo "VCR_PROD_USER / VCR_PROD_PASSWORD not set (Protected, scope production)"; exit 1; }
+  script:
+    # v0.0.0-<ts>-<sha>: unique on retries, never a release tag (semantic-release owns vX.Y.Z), still vN.N.N-prefixed
+    # for the VERSION build arg (component-base parses it). Scan tags pile up in the registry project: give
+    # v0.0.0-* a retention rule there when that starts to matter.
+    - export TAG="v0.0.0-$(date +%y%m%d%H%M%S)-${CI_COMMIT_SHORT_SHA}"
+    - echo "$VCR_PROD_PASSWORD" | docker login -u "$VCR_PROD_USER" --password-stdin "${HCM_REGISTRY_PROJECT%%/*}"
+    - docker build --platform linux/amd64 --build-arg VERSION="$TAG" -t "$HCM_REGISTRY_PROJECT/$IMAGE_NAME:$TAG" .
+    - docker push "$HCM_REGISTRY_PROJECT/$IMAGE_NAME:$TAG"
+    - docker logout "${HCM_REGISTRY_PROJECT%%/*}"
+    # HCM image for sec_trivy_image
+    - echo "SCAN_IMAGE=$HCM_REGISTRY_PROJECT/$IMAGE_NAME:$TAG" | tee scan.env
+  artifacts:
+    reports:
+      dotenv: scan.env
+
 # ---------------------------------------------------------------- release (main, manual)
 # A manual run is the "cut a release" step. Conventional Commits since the last tag decide the version; nothing
 # releasable -> the job succeeds without a release. The job then creates the new tag's pipeline (build-prod).
 release:
   stage: release
   image: docker.io/library/node:24.22.0   # debian: has git
-  needs: [build-vet, test, govulncheck]   # the security gate runs in the tag pipeline this job starts
+  needs:
+    - build-vet
+    - test
+    - govulncheck
+    # Defined in .gitlab/ci/security.yml, which is included for pushes to main (same rule as this job). GitLab
+    # checks needs on the whole file and the other pipelines do not load that file, hence "optional"; in a main
+    # pipeline the gate exists and this job waits for it. The tag pipeline this job starts runs the gate again.
+    # Run "security-scan" first: this job only becomes runnable once the gate has passed.
+    - job: security_gate
+      optional: true
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
       when: manual
