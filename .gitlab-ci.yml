@@ -18,8 +18,9 @@
 #                           HAN  $VCR_HAN_REGISTRY/vngcloud-blockstorage-csi-driver:vX.Y.Z
 #                         Same paths and single linux/amd64 image as the GitHub build_prod.yml, so the Helm chart
 #                         (image.repository + v{appVersion}) needs no change.
+#   push to develop    -> checks + dev image (build-dev, below); Run pipeline (web or API) on any branch builds
+#                         the same dev image for that branch. main and develop carry this same file.
 # Other branch pushes create no pipeline (their checks run in the MR pipeline), so nothing runs twice.
-# The develop branch keeps its own .gitlab-ci.yml (dev images on "[build]" commits).
 #
 # The build needs no credentials for Go modules: every dependency is public and the Dockerfile downloads them
 # through proxy.golang.org. The image version goes into the binary through the VERSION build arg (the Makefile
@@ -46,31 +47,25 @@
 #                                     (Maintainer, api + write_repository) of the release bot. It pushes the
 #                                     release commit to main (protected branch) and creates the tag.
 #
-# Who runs the tag pipeline: the tag pipeline loads devsecops/security-ci, a private project the release bot
-# cannot read (a group access token bot cannot be made a member of another group). A push by the bot (the
-# release commit to main, the tag) therefore skips the security include (first rule below) or GitLab would fail
-# on it; the bot's tag push creates no pipeline at all (workflow rule below). Instead the release job creates
-# the tag pipeline itself through the trigger API with CI_JOB_TOKEN, so it runs as the person who started the
-# release job. A tag pushed by a person still gets its pipeline from the push as before.
+# Who runs the tag pipeline: the release bot's tag push, as in vngcloud-load-balancer-controller. The bot is a
+# direct member of the vks/system-services group, which is invited to devsecops/security-ci as Reporter, so it
+# reads the security template. A tag pipeline created with CI_JOB_TOKEN (the trigger API) cannot load that
+# private include (422 "not found or access denied", v1.6.2), so the release job does not create one.
 
 include:
-  # Security scans and the SecObserve gate: release tags, and pushes to main (the "security-scan" button);
-  # never the bot's pushes (the release commit to main, the tag).
+  # Security scans and the SecObserve gate: release tags, and pushes to main (the "security-scan" button).
   - local: .gitlab/ci/security.yml
     rules:
-      - if: '$CI_PIPELINE_SOURCE == "push" && $GITLAB_USER_LOGIN =~ /^(group|project)_\d+_bot/'
-        when: never
       - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
       - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
 
 workflow:
   rules:
-    # The release bot's tag push: the release job creates this tag's pipeline (see the header).
-    - if: '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "push" && $GITLAB_USER_LOGIN =~ /^(group|project)_\d+_bot/'
-      when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH == "develop" && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_COMMIT_BRANCH'
 
 default:
   tags: [vks-runner-k8s-ci]       # k8s runner #97 (project runner); it does not pick up untagged jobs
@@ -88,6 +83,7 @@ variables:
   DOCKER_VERSION: "29.9.1"
   IMAGE_NAME: vngcloud-blockstorage-csi-driver
   HCM_REGISTRY_PROJECT: vcr.vngcloud.vn/81-vks-public
+  DEV_REGISTRY_PROJECT: vcr.vngcloud.vn/60108-vks-public
 
 # ---------------------------------------------------------------- check (all pipelines)
 .go:
@@ -265,6 +261,32 @@ build-prod:
     reports:
       dotenv: build.env
 
+# ---------------------------------------------------------------- build-dev (develop, Run pipeline)
+# Same dev image path and tag as the former develop CI ("[build]" commits), so whatever pulls dev images keeps
+# working: <dev>/vngcloud-blockstorage-csi-driver/amd64:v0.0.0-<ts>-<sha> (vN.N.N-prefixed for the VERSION
+# build arg). VCR_USER / VCR_PASSWORD are Protected group variables: develop is a protected branch; Run pipeline
+# on an unprotected branch fails at the login with a clear message.
+build-dev:
+  extends: .docker-build
+  needs: [build-vet, test]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop" && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_COMMIT_BRANCH'
+  before_script:
+    # wait for the dind service; it fails to start if the runner is not privileged
+    - for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
+    - docker info >/dev/null || { echo "dind not reachable - runner needs privileged = true"; exit 1; }
+    - test -n "$VCR_USER" && test -n "$VCR_PASSWORD" || { echo "VCR_USER / VCR_PASSWORD not set (Protected variables, run on a protected branch)"; exit 1; }
+  script:
+    - export TAG="v0.0.0-$(date +%y%m%d%H%M%S)-${CI_COMMIT_SHORT_SHA}"
+    - echo "$VCR_PASSWORD" | docker login -u "$VCR_USER" --password-stdin "${DEV_REGISTRY_PROJECT%%/*}"
+    # linux/amd64 only, like build-prod: the utils stages RUN under the target platform, so arm64 needs qemu
+    # binfmt registered on the runner host kernel (the former develop CI did that from a privileged container).
+    - docker build --platform linux/amd64 --build-arg VERSION="$TAG" -t "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" .
+    - docker push "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG"
+    - docker logout "${DEV_REGISTRY_PROJECT%%/*}"
+    - echo "dev image $DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG ($CI_COMMIT_REF_NAME $CI_COMMIT_SHORT_SHA)"
+
 # ---------------------------------------------------------------- scan-build (main, after "security-scan")
 # Pressing "security-scan" on a main pipeline also builds the linux/amd64 image and pushes it to HCM under a
 # v0.0.0-<ts>-<sha> tag, so sec_trivy_image can scan it and SecObserve supersedes the "main" observations
@@ -308,7 +330,7 @@ scan-build:
 
 # ---------------------------------------------------------------- release (main, manual)
 # A manual run is the "cut a release" step. Conventional Commits since the last tag decide the version; nothing
-# releasable -> the job succeeds without a release. The job then creates the new tag's pipeline (build-prod).
+# releasable -> the job succeeds without a release. The bot's tag push then creates the tag pipeline (build-prod).
 release:
   stage: release
   image: docker.io/library/node:24.22.0   # debian: has git
@@ -352,13 +374,3 @@ release:
       -p @semantic-release/git@11.0.1
       -p conventional-changelog-conventionalcommits@9.3.1
       semantic-release
-    # Start the tag pipeline as the person who ran this job (see the header): the bot's own tag push creates none.
-    # @semantic-release/git tagged the release commit it made, which is HEAD; no tag means nothing was released.
-    - |
-      tag=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-      if [ -z "$tag" ]; then echo "no release tag on HEAD: nothing released, no tag pipeline"; exit 0; fi
-      echo "creating the pipeline for $tag"
-      resp=$(curl -sS --fail-with-body -X POST --form "token=$CI_JOB_TOKEN" --form "ref=$tag" \
-        "https://${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/trigger/pipeline") \
-        || { echo "$resp"; echo "could not create the $tag pipeline: run it by hand (Build > Pipelines > Run pipeline, ref $tag)"; exit 1; }
-      echo "$resp" | grep -o '"web_url":"[^"]*"' | head -n1
