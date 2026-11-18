@@ -1,3 +1,16 @@
+## [1.6.2](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.1...v1.6.2) (2026-11-18)
+
+### Bug Fixes
+
+* bump go-runner base image to go1.26.11 to clear Critical stdlib CVEs ([!8](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/8), tuannt11, [54c24be](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/54c24be156b7d68c2343f162b4e9ed0e38492e48))
+
+### Continuous Integration
+
+* create the release tag pipeline as the release job user ([!7](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/7), Tran Van Ty, [a8c7272](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/a8c7272aabc24206a177dca5a0c5b63317f41060))
+  The release bot pushes the tag, so the tag pipeline ran as the bot. The bot cannot read the private devsecops/security-ci project (a group access token bot cannot be a member of another group), so GitLab created that pipeline with no jobs and every release needed a hand-made tag pipeline.
+
+* manual security-scan button on main, release behind the security gate ([!8](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/8), tuannt11, [ee8f449](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/ee8f4494c320bf4d695b870b0e55af396b28fe3b))
+
 ## [1.6.1](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.0...v1.6.1) (2026-11-12)
 
 ### Bug Fixes
