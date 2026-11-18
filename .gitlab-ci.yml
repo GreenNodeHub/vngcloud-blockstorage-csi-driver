@@ -46,28 +46,20 @@
 #                                     (Maintainer, api + write_repository) of the release bot. It pushes the
 #                                     release commit to main (protected branch) and creates the tag.
 #
-# Who runs the tag pipeline: the tag pipeline loads devsecops/security-ci, a private project the release bot
-# cannot read (a group access token bot cannot be made a member of another group). A push by the bot (the
-# release commit to main, the tag) therefore skips the security include (first rule below) or GitLab would fail
-# on it; the bot's tag push creates no pipeline at all (workflow rule below). Instead the release job creates
-# the tag pipeline itself through the trigger API with CI_JOB_TOKEN, so it runs as the person who started the
-# release job. A tag pushed by a person still gets its pipeline from the push as before.
+# Who runs the tag pipeline: the release bot's tag push, as in vngcloud-load-balancer-controller. The bot is a
+# direct member of the vks/system-services group, which is invited to devsecops/security-ci as Reporter, so it
+# reads the security template. A tag pipeline created with CI_JOB_TOKEN (the trigger API) cannot load that
+# private include (422 "not found or access denied", v1.6.2), so the release job does not create one.
 
 include:
-  # Security scans and the SecObserve gate: release tags, and pushes to main (the "security-scan" button);
-  # never the bot's pushes (the release commit to main, the tag).
+  # Security scans and the SecObserve gate: release tags, and pushes to main (the "security-scan" button).
   - local: .gitlab/ci/security.yml
     rules:
-      - if: '$CI_PIPELINE_SOURCE == "push" && $GITLAB_USER_LOGIN =~ /^(group|project)_\d+_bot/'
-        when: never
       - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
       - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
 
 workflow:
   rules:
-    # The release bot's tag push: the release job creates this tag's pipeline (see the header).
-    - if: '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "push" && $GITLAB_USER_LOGIN =~ /^(group|project)_\d+_bot/'
-      when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -352,13 +344,3 @@ release:
       -p @semantic-release/git@11.0.1
       -p conventional-changelog-conventionalcommits@9.3.1
       semantic-release
-    # Start the tag pipeline as the person who ran this job (see the header): the bot's own tag push creates none.
-    # @semantic-release/git tagged the release commit it made, which is HEAD; no tag means nothing was released.
-    - |
-      tag=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-      if [ -z "$tag" ]; then echo "no release tag on HEAD: nothing released, no tag pipeline"; exit 0; fi
-      echo "creating the pipeline for $tag"
-      resp=$(curl -sS --fail-with-body -X POST --form "token=$CI_JOB_TOKEN" --form "ref=$tag" \
-        "https://${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/trigger/pipeline") \
-        || { echo "$resp"; echo "could not create the $tag pipeline: run it by hand (Build > Pipelines > Run pipeline, ref $tag)"; exit 1; }
-      echo "$resp" | grep -o '"web_url":"[^"]*"' | head -n1
