@@ -1,18 +1,31 @@
-# Security scans for release tags only: .gitlab-ci.yml includes this file with a release-tag rule, so merge
-# requests, develop, main and manual pipelines never load devsecops/security-ci.
+# Security scans for release tags and for pushes to main: .gitlab-ci.yml includes this file for those two only,
+# so merge requests, develop, manual pipelines and other branches never load devsecops/security-ci.
 #
 # devsecops/security-ci templates, results uploaded to SecObserve (https://secobserve.vngcloud.tech),
-# Product Group "Portal", product "$CI_PROJECT_NAME". The project is private: whoever runs the tag pipeline
-# needs Reporter on it, otherwise GitLab does not create the pipeline. The release bot cannot get it, so its tag
-# push skips this file and the release job creates the tag pipeline as the person who ran it (.gitlab-ci.yml).
+# Product Group "Portal", product "$CI_PROJECT_NAME". The project is private: whoever creates the pipeline (a
+# Maintainer merging into main, the person running the release job for the tag) needs Reporter on it, otherwise
+# GitLab does not create the pipeline. They have it through the vks and vks/system-services groups, which are
+# invited to that project as Reporter (see RELEASE_TOKEN in .gitlab-ci.yml). The release bot's own pushes skip
+# this file (include rule there) and the release job creates the tag pipeline as the person who ran it.
 #
-# Order in the tag pipeline:
+# On main, nothing runs until someone presses "security-scan" (merges alone do not scan):
+#   security-scan (manual) -> static scans + OSV sync -> security_gate (blocking) -> release (manual, needs the
+#   gate); in parallel scan-build pushes a v0.0.0-<ts>-<sha> image -> sec_trivy_image on it (uploaded to
+#   SecObserve; it cannot block, the image is pushed)
+# On a tag, automatically:
 #   static scans + OSV sync -> security_gate (blocking) -> build-prod (manual, needs the gate)
-#   -> sec_trivy_image on the pushed image (uploaded to SecObserve; it cannot block, the image is pushed)
+#   -> sec_trivy_image on the pushed image
+# The gate reads the state SecObserve holds for the product, not only this run's reports: what an image scan
+# finds is judged by the next gate. If such a finding blocks, fix it on main (base image, dependency) or assess
+# it in SecObserve.
 
 include:
   - project: "devsecops/security-ci"
-    ref: main   # TODO: pin a tag or sha once we can read the project
+    # Pinned to the commit of tag v2026.11.13 (same pin as vngcloud-load-balancer-controller): these templates
+    # run in the release flow, next to the production registry credentials, so a template change must be read
+    # here before it takes effect. To upgrade: pick a newer protected tag of that project, read its diff of
+    # templates/, and set the tag's commit sha here.
+    ref: 126f6c858ac48a0c14e005fb844866737059adb4
     file:
       - "templates/prepare_product.yml"
       - "templates/prepare_security.yml"
@@ -26,16 +39,39 @@ include:
 
 variables:
   SO_API_BASE_URL: "https://secobserve.vngcloud.tech"
-  # TODO: pin these images once we can read hub-cls.
-  SCANNER_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/scanners:latest"
-  LINGUIST_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/github-linguist:latest"
+  # Same release as the pinned templates. Upgrade them together with the template ref above.
+  SCANNER_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/scanners:v2026.11.13"
+  LINGUIST_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/github-linguist:v2026.11.13"
   SO_PRODUCT_NAME: "$CI_PROJECT_NAME"
   # The gate template only accepts main/master. A release tag is cut from main, so its findings are filed there.
   SO_BRANCH_NAME: "main"
 
+# Main pipelines only: the button that starts the scans. Press it when a scan or a release is planned; the
+# release job needs security_gate, so it cannot be run before the scans ran and the gate passed. Not on tags:
+# there the scans start with the pipeline.
+security-scan:
+  stage: check
+  image: docker.io/library/alpine:3.24
+  needs: []
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+      when: manual
+      allow_failure: true   # a main pipeline nobody scans stays green instead of "blocked"
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "security scans started by $GITLAB_USER_LOGIN"
+
+# The two entry jobs wait for the button on main; on a tag the button does not exist ("optional") and they
+# start with the pipeline. Every other scan job needs one of them.
+.sec_entry:
+  needs:
+    - job: security-scan
+      optional: true
+
 # Create/reuse the Product in Product Group Portal, pin SO_PRODUCT_NAME via dotenv.
 prepare_product:
-  extends: .prepare_product
+  extends: [.prepare_product, .sec_entry]
   stage: check
   variables:
     # Job level on purpose: the template sets SO_PRODUCT_GROUP_NAME=$CI_PROJECT_NAMESPACE there.
@@ -44,7 +80,7 @@ prepare_product:
 
 # Detect languages -> SEMGREP_RULES via dotenv (allow_failure in the template).
 languages_dection:
-  extends: .prepare_security
+  extends: [.prepare_security, .sec_entry]
   stage: check
 
 # Static scans on the checkout; they start with the pipeline, not after the Go checks.
@@ -105,18 +141,23 @@ security_gate:
     - job: sec_osv_sync
       artifacts: false
 
-# Scans the linux/amd64 image build-prod pushed to HCM, with a pull-only
-# account: the scanner never gets the push credentials.
+# Scans the linux/amd64 image build-prod (release tag) or scan-build (main, after the button) pushed to HCM,
+# with a pull-only account: the scanner never gets the push credentials.
 sec_trivy_image:
   extends: .trivy_image
   stage: image_scan
   needs:
     - job: prepare_product
-    - job: build-prod   # waits for the manual approval
+    # Exactly one of the two image producers exists in each pipeline mode (release tag vs main scan run);
+    # both are "optional" so the other mode stays valid, and the SCAN_IMAGE check below asserts one of them ran.
+    - job: build-prod   # release-tag pipeline: waits for the manual approval
+      optional: true
+    - job: scan-build   # main pipeline: no gate, no approval - the scan is the point
+      optional: true
   variables:
     REPORT_NAME: "trivy-image.cdx.json"
     TRIVY_USERNAME: "$VCR_PROD_PULL_USER"
     TRIVY_PASSWORD: "$VCR_PROD_PULL_PASSWORD"
   before_script:
-    - test -n "$SCAN_IMAGE" || { echo "build-prod did not pass SCAN_IMAGE"; exit 1; }
+    - test -n "$SCAN_IMAGE" || { echo "neither build-prod nor scan-build passed SCAN_IMAGE"; exit 1; }
     - export TARGET="$SCAN_IMAGE" SO_ORIGIN_DOCKER_IMAGE_NAME_TAG="$SCAN_IMAGE"
