@@ -375,15 +375,13 @@ release:
     GITLAB_PREFIX: "/api/v4"
   script:
     - test -n "$RELEASE_TOKEN" || { echo "RELEASE_TOKEN is not set (Protected variable, protected branches only)"; exit 1; }
+    # semantic-release and its plugins come from ci/release/package-lock.json (every transitive package pinned with its
+    # integrity hash), installed without install scripts and before the token is exported. Copied to the repo root so
+    # that plugins and the conventionalcommits preset resolve from the working directory. The conventionalcommits
+    # preset: "!" means major (the default angular preset ignores it); 10.x needs a newer changelog writer than
+    # release-notes-generator ships, so stay on 9.x (ci/release/package.json).
+    - cp ci/release/package.json ci/release/package-lock.json .
+    - npm ci --ignore-scripts --no-audit --no-fund
     # @semantic-release/gitlab reads GL_TOKEN/GITLAB_TOKEN; the project GITLAB_TOKEN variable is a read token
     - export GL_TOKEN="$RELEASE_TOKEN" GITLAB_TOKEN="$RELEASE_TOKEN"
-    # conventionalcommits preset: "!" means major (the default angular preset ignores it); 10.x needs a newer
-    # changelog writer than release-notes-generator ships, so stay on 9.x
-    - >
-      npx --yes
-      -p semantic-release@25.0.9
-      -p @semantic-release/gitlab@13.3.3
-      -p @semantic-release/changelog@7.0.0
-      -p @semantic-release/git@11.0.1
-      -p conventional-changelog-conventionalcommits@9.3.1
-      semantic-release
+    - npx --no-install semantic-release

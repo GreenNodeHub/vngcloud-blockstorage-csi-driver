@@ -1,0 +1,12 @@
+{
+  "name": "vngcloud-blockstorage-csi-driver-release",
+  "private": true,
+  "description": "semantic-release and plugins for the GitLab release job, locked by package-lock.json (npm ci --ignore-scripts)",
+  "devDependencies": {
+    "semantic-release": "25.0.9",
+    "@semantic-release/gitlab": "13.3.3",
+    "@semantic-release/changelog": "7.0.0",
+    "@semantic-release/git": "11.0.1",
+    "conventional-changelog-conventionalcommits": "9.3.1"
+  }
+}
