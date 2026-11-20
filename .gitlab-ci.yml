@@ -163,6 +163,15 @@ govulncheck:
       test -z "$blocked" || { echo "reachable vulnerabilities not on GOVULN_ALLOW:"; echo "$blocked"; exit 1; }
       echo "only allowed vulnerabilities remain: $(echo $ids)"
 
+# The Dockerfile builds with the Go version and image the CI jobs use: GO_VERSION, its digest, the go.mod toolchain.
+check-build-inputs:
+  stage: check
+  image: docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  needs: []
+  script:
+    - grep -qxF "toolchain go${GO_VERSION}" go.mod || { echo "go.mod toolchain is not go${GO_VERSION}"; exit 1; }
+    - grep -qxF "ARG GOLANG_IMAGE=docker.io/library/golang:${GO_VERSION}@${GOLANG_DIGEST}" Dockerfile || { echo "Dockerfile GOLANG_IMAGE is not golang:${GO_VERSION}@${GOLANG_DIGEST}"; exit 1; }
+
 # Conventional Commits MR title.
 mr-title:
   stage: check
