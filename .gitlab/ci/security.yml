@@ -40,8 +40,10 @@ include:
 variables:
   SO_API_BASE_URL: "https://secobserve.vngcloud.tech"
   # Same release as the pinned templates. Upgrade them together with the template ref above.
-  SCANNER_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/scanners:v2026.11.13"
-  LINGUIST_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/github-linguist:v2026.11.13"
+  # By digest: the template jobs run these images on protected refs, where they see RELEASE_TOKEN and the
+  # other protected group variables, so a re-pushed tag must not reach them unread.
+  SCANNER_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/scanners:v2026.11.13@sha256:fba59b88a5d6cc03472fc2d8ee121c9a55e0ef30ac75a89fb3e591df67431887"
+  LINGUIST_IMAGE: "hub-cls.vngcloud.tech/static/devsecops/github-linguist:v2026.11.13@sha256:e21d0826627449c4b73d33f42a142a3c1f27d8bd3a820ebc09fd2654289d8b38"
   SO_PRODUCT_NAME: "$CI_PROJECT_NAME"
   # The gate template only accepts main/master. A release tag is cut from main, so its findings are filed there.
   SO_BRANCH_NAME: "main"
@@ -51,7 +53,7 @@ variables:
 # there the scans start with the pipeline.
 security-scan:
   stage: check
-  image: docker.io/library/alpine:3.24
+  image: docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
   needs: []
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
