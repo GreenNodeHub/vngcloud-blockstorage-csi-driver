@@ -13,8 +13,9 @@
 ################################################################################
 ##                               BUILD ARGS                                   ##
 ################################################################################
+# Every default image below is pinned by digest (multi-arch index): change tag and digest together.
 # This build arg allows the specification of a custom Golang image.
-ARG GOLANG_IMAGE=golang:1.26.11
+ARG GOLANG_IMAGE=docker.io/library/golang:1.26.11@sha256:4165ee6bf3b7811fd7b40373290405c83d0167dcb87ee5f29c427cdcef45ff8f
 
 # The distroless image on which the CPI manager image is built.
 #
@@ -22,11 +23,11 @@ ARG GOLANG_IMAGE=golang:1.26.11
 # deterministic builds. Follow what kubernetes uses to build
 # kube-controller-manager, for example for 1.27.x:
 # https://github.com/kubernetes/kubernetes/blob/release-1.27/build/common.sh#L99
-ARG DISTROLESS_IMAGE=registry.k8s.io/build-image/go-runner:v2.4.0-go1.26.11-bookworm.0
+ARG DISTROLESS_IMAGE=registry.k8s.io/build-image/go-runner:v2.4.0-go1.26.11-bookworm.0@sha256:57e0d829219aa77891b2d642005406d05c9270ddac16e6401e2f07e8eba93e88
 
 # We use Alpine as the source for default CA certificates and some output
 # images
-ARG ALPINE_IMAGE=alpine:3.17.5
+ARG ALPINE_IMAGE=docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # vngcloud-blockstorage-csi-driver uses Debian as a base image.
 #
@@ -54,7 +55,7 @@ ARG ALPINE_IMAGE=alpine:3.17.5
 # tools/csi-deps.sh, and every path its four wildcard copies expand to, exist
 # in the bookworm versions of the eight packages installed at the utils stage.
 # The utils-check stage remains the real gate.
-ARG DEBIAN_IMAGE=registry.k8s.io/build-image/debian-base:bookworm-v1.0.8
+ARG DEBIAN_IMAGE=registry.k8s.io/build-image/debian-base:bookworm-v1.0.8@sha256:bb933ac3606ff3f69854a7eba5da1eaef5064ef62d83f3cb0e4be40eb53522e0
 
 ################################################################################
 ##                              BUILD STAGE                                   ##

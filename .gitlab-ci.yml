@@ -80,7 +80,11 @@ stages:
 
 variables:
   GO_VERSION: "1.26.11"           # the go.mod toolchain and the Dockerfile GOLANG_IMAGE
+  # digest (multi-arch index) of golang:${GO_VERSION}: change it with GO_VERSION
+  GOLANG_DIGEST: "sha256:4165ee6bf3b7811fd7b40373290405c83d0167dcb87ee5f29c427cdcef45ff8f"
   DOCKER_VERSION: "29.9.1"
+  # digest of docker:${DOCKER_VERSION} (the same image as the -dind tag): change it with DOCKER_VERSION
+  DOCKER_DIGEST: "sha256:3e5756e2b6dad6a5f1f5deacf0a19f9eaa2581b76ae092b2d4a118162e1d4d4e"
   IMAGE_NAME: vngcloud-blockstorage-csi-driver
   HCM_REGISTRY_PROJECT: vcr.vngcloud.vn/81-vks-public
   DEV_REGISTRY_PROJECT: vcr.vngcloud.vn/60108-vks-public
@@ -88,7 +92,7 @@ variables:
 # ---------------------------------------------------------------- check (all pipelines)
 .go:
   stage: check
-  image: docker.io/library/golang:${GO_VERSION}   # debian: bash, git, make
+  image: docker.io/library/golang:${GO_VERSION}@${GOLANG_DIGEST}   # debian: bash, git, make
   needs: []
   variables:
     GOTOOLCHAIN: local            # an image older than go.mod fails here instead of downloading another Go
@@ -162,7 +166,7 @@ govulncheck:
 # Conventional Commits MR title.
 mr-title:
   stage: check
-  image: docker.io/library/alpine:3.24
+  image: docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
   needs: []
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -177,9 +181,9 @@ mr-title:
 # Shared docker-build setup (build-prod, scan-build): dind as a service, plain TCP on loopback.
 .docker-build:
   stage: build
-  image: docker:${DOCKER_VERSION}
+  image: docker:${DOCKER_VERSION}@${DOCKER_DIGEST}
   services:
-    - name: docker:${DOCKER_VERSION}-dind
+    - name: docker:${DOCKER_VERSION}-dind@${DOCKER_DIGEST}
       alias: docker
       # Plain TCP, bound to loopback: the job containers share the pod network namespace, so nothing else on the
       # runner cluster can reach this privileged daemon. The command starts with "dockerd": when it starts with a
@@ -333,7 +337,7 @@ scan-build:
 # releasable -> the job succeeds without a release. The bot's tag push then creates the tag pipeline (build-prod).
 release:
   stage: release
-  image: docker.io/library/node:24.22.0   # debian: has git
+  image: docker.io/library/node:24.22.0@sha256:925de64a85319052d6971ae81ef2417da956e8a3a2c4a0fac732327970f017f5   # debian: has git
   needs:
     - build-vet
     - test
@@ -361,7 +365,7 @@ release:
     GITLAB_URL: "https://${CI_SERVER_HOST}"
     GITLAB_PREFIX: "/api/v4"
   script:
-    - test -n "$RELEASE_TOKEN" || { echo "RELEASE_TOKEN is not set (Protected variable, main only)"; exit 1; }
+    - test -n "$RELEASE_TOKEN" || { echo "RELEASE_TOKEN is not set (Protected variable, protected branches only)"; exit 1; }
     # @semantic-release/gitlab reads GL_TOKEN/GITLAB_TOKEN; the project GITLAB_TOKEN variable is a read token
     - export GL_TOKEN="$RELEASE_TOKEN" GITLAB_TOKEN="$RELEASE_TOKEN"
     # conventionalcommits preset: "!" means major (the default angular preset ignores it); 10.x needs a newer
