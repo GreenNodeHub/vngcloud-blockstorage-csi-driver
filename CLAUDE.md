@@ -33,7 +33,7 @@ repo (`knowledge/`, `AGENTS.md`). Management farms are read-only for agents.
 - `.gitlab-ci.yml`: GitLab CI, the same file on main and develop. Merge requests run the checks (gofmt, build,
   vet, `make unit`, `make lint` on new code, govulncheck, MR title); pushes to develop build the dev image
   (`build-dev`); `.gitlab/ci/security.yml` holds the release-tag security scans.
-- `REVIEW.md`: rules of the review gate. Every MR into main/dev/develop triggers `claude-review-bridge` ->
+- `REVIEW.md`: rules of the review gate. Every MR into main/develop triggers `claude-review-bridge` ->
   `vks/review-code-gate`, which reads `REVIEW.md` from the MR's target branch and blocks the merge until its
   findings are fixed (risky changes such as CI also need a person's approval). A change to `REVIEW.md` takes
   effect once merged into that branch.
