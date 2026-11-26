@@ -303,6 +303,9 @@ build-prod:
 build-dev:
   extends: .docker-build
   needs: [build-vet, test]
+  # one build-dev per commit at a time (a develop push and a Run pipeline on the same commit), so the check below
+  # and the push of the commit tag cannot interleave
+  resource_group: build-dev-$CI_COMMIT_SHA
   rules:
     - if: '$CI_COMMIT_BRANCH == "develop" && $CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_COMMIT_BRANCH'
@@ -320,14 +323,19 @@ build-dev:
     - docker push "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG"
     # The commit tag is pushed once: a retried job or a second Run pipeline on the same commit rebuilds an image
     # that is not byte-identical, and overwriting the tag would leave nodes on different images under one name.
+    # Push only when the registry says the tag does not exist (VCR/Harbor: "artifact ... not found"; other
+    # registries: "manifest unknown"); any other inspect error fails the job.
     - export SHA_TAG="v0.0.0-dev-$(printf '%.7s' "$CI_COMMIT_SHA")"
     - |
       ref="$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$SHA_TAG"
-      if docker manifest inspect "$ref" >/dev/null 2>&1; then
+      if out=$(docker manifest inspect "$ref" 2>&1); then
         echo "$ref already exists: not overwritten"
-      else
+      elif printf '%s' "$out" | grep -qiE 'no such manifest|manifest unknown|artifact .* not found'; then
         docker tag "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" "$ref"
         docker push "$ref"
+      else
+        echo "cannot tell whether $ref exists, not pushing it: $out"
+        exit 1
       fi
     - docker logout "${DEV_REGISTRY_PROJECT%%/*}"
     - echo "dev image $DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG (also :$SHA_TAG; $CI_COMMIT_REF_NAME $CI_COMMIT_SHORT_SHA)"
