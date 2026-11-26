@@ -317,9 +317,17 @@ build-dev:
     # binfmt registered on the runner host kernel (the former develop CI did that from a privileged container).
     - docker build --platform linux/amd64 --build-arg VERSION="$TAG" -t "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" .
     - docker push "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG"
+    # The commit tag is pushed once: a retried job or a second Run pipeline on the same commit rebuilds an image
+    # that is not byte-identical, and overwriting the tag would leave nodes on different images under one name.
     - export SHA_TAG="v0.0.0-dev-$(printf '%.7s' "$CI_COMMIT_SHA")"
-    - docker tag "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$SHA_TAG"
-    - docker push "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$SHA_TAG"
+    - |
+      ref="$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$SHA_TAG"
+      if docker manifest inspect "$ref" >/dev/null 2>&1; then
+        echo "$ref already exists: not overwritten"
+      else
+        docker tag "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" "$ref"
+        docker push "$ref"
+      fi
     - docker logout "${DEV_REGISTRY_PROJECT%%/*}"
     - echo "dev image $DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG (also :$SHA_TAG; $CI_COMMIT_REF_NAME $CI_COMMIT_SHORT_SHA)"
 
