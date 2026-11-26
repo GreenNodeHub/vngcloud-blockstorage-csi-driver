@@ -1,7 +1,10 @@
 # GitLab CI for the main line of vngcloud-blockstorage-csi-driver.
 #
 # Replaces the GitHub workflows of main (.github/workflows/{ci,release,build_prod,build_dev,pr-title}.yml):
-#   merge request      -> checks: gofmt + build + vet, unit tests (make unit), lint on new code, govulncheck, MR title
+#   merge request      -> checks: gofmt + build + vet, unit tests (make unit), lint on new code, govulncheck, MR title;
+#                         into main/dev/develop also the review gate (claude-review-bridge -> vks/review-code-gate,
+#                         rules in REVIEW.md on the target branch), which blocks the merge until its findings are
+#                         fixed and, for risky changes such as CI, a person has approved
 #   push to main       -> checks. Two manual steps, in this order, when wanted (same model as
 #                         vngcloud-load-balancer-controller):
 #                         "security-scan" (in .gitlab/ci/security.yml) starts the security scans, the SecObserve
@@ -71,6 +74,7 @@ default:
   tags: [vks-runner-k8s-ci]       # k8s runner #97 (project runner); it does not pick up untagged jobs
 
 stages:
+  - review          # MR pipelines into main/dev/develop: the review gate (claude-review-bridge)
   - check
   - scan            # release tags, and main after "security-scan" (.gitlab/ci/security.yml)
   - security_gate   # release tags, and main after "security-scan"
@@ -104,6 +108,20 @@ variables:
       lim=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo max)
       case "$lim" in max|''|*[!0-9]*) export GOMEMLIMIT="$GO_MEMLIMIT" ;; *) export GOMEMLIMIT=$((lim / 100 * 85)) ;; esac
       echo "pod memory limit: $lim, GOMEMLIMIT=$GOMEMLIMIT"
+
+# The review gate (vks/review-code-gate) reviews every MR into main/dev/develop; REVIEW.md, on the
+# target branch, says what Important means here. Needs no secrets and passes no variables: the gate
+# derives the reviewed repo, MR and upstream pipeline from the pipeline link itself.
+claude-review-bridge:
+  stage: review
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME =~ /^(main|dev|develop)$/'
+  inherit:
+    variables: false             # never forward this repo's variables into the gate
+  trigger:
+    project: vks/review-code-gate
+    branch: main
+    strategy: depend
 
 build-vet:
   extends: .go
@@ -277,8 +295,10 @@ build-prod:
 # ---------------------------------------------------------------- build-dev (develop, Run pipeline)
 # Same dev image path and tag as the former develop CI ("[build]" commits), so whatever pulls dev images keeps
 # working: <dev>/vngcloud-blockstorage-csi-driver/amd64:v0.0.0-<ts>-<sha> (vN.N.N-prefixed for the VERSION
-# build arg). VCR_USER / VCR_PASSWORD are Protected group variables: develop is a protected branch; Run pipeline
-# on an unprotected branch fails at the login with a clear message.
+# build arg). The same image is also tagged v0.0.0-dev-<sha7>: a name derived from the commit alone, which the
+# agentic orchestrator uses to note a merged develop commit's image on its task. VCR_USER / VCR_PASSWORD are
+# Protected group variables: develop is a protected branch; Run pipeline on an unprotected branch fails at the
+# login with a clear message.
 build-dev:
   extends: .docker-build
   needs: [build-vet, test]
@@ -297,8 +317,11 @@ build-dev:
     # binfmt registered on the runner host kernel (the former develop CI did that from a privileged container).
     - docker build --platform linux/amd64 --build-arg VERSION="$TAG" -t "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" .
     - docker push "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG"
+    - export SHA_TAG="v0.0.0-dev-$(printf '%.7s' "$CI_COMMIT_SHA")"
+    - docker tag "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG" "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$SHA_TAG"
+    - docker push "$DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$SHA_TAG"
     - docker logout "${DEV_REGISTRY_PROJECT%%/*}"
-    - echo "dev image $DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG ($CI_COMMIT_REF_NAME $CI_COMMIT_SHORT_SHA)"
+    - echo "dev image $DEV_REGISTRY_PROJECT/$IMAGE_NAME/amd64:$TAG (also :$SHA_TAG; $CI_COMMIT_REF_NAME $CI_COMMIT_SHORT_SHA)"
 
 # ---------------------------------------------------------------- scan-build (main, after "security-scan")
 # Pressing "security-scan" on a main pipeline also builds the linux/amd64 image and pushes it to HCM under a
