@@ -124,16 +124,6 @@ RUN /tools/csi-deps-check.sh
 # step 3: build tiny vngcloud-blockstorage-csi-driver image with only necessary files
 FROM --platform=${TARGETPLATFORM} ${DISTROLESS_IMAGE} as vngcloud-blockstorage-csi-driver
 
-# This image intentionally has no USER directive and runs as root: the node
-# service stages and publishes volumes by mounting and formatting block
-# devices (pkg/mounter's mount.SafeFormatAndMount runs mount/mkfs), which
-# requires root in a privileged pod. A single image serves both the controller
-# and the node service, so a USER here would break the node plugin on every
-# node. If the controller ever needs to run nonroot, set runAsUser in the pod
-# securityContext of the Helm chart (vks-helm-charts) instead of adding USER
-# here. This is why the Semgrep dockerfile.security.missing-user.missing-user
-# finding on this file is accepted as a known risk.
-
 # Copying csi-deps-check.sh simply ensures that the resulting image has a dependency
 # on vngcloud-blockstorage-csi-driver-utils-check and therefore that the check has passed
 COPY --from=vngcloud-blockstorage-csi-driver-utils-check /tools/csi-deps-check.sh /bin/csi-deps-check.sh
