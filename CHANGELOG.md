@@ -1,3 +1,10 @@
+## [1.6.4](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.3...v1.6.4) (2026-12-12)
+
+### Bug Fixes
+
+* **deps:** build with Go 1.26.12, bump golang.org/x/net to v0.64.0 ([!26](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/26), Tran Van Ty, [3686fb7](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/3686fb7ead2aa2dcee5bec2948050d0ee724e697))
+  Fixes GO-2026-7037/7039/7049/7051/7052 (Go 1.26.11 standard library, golang.org/x/net v0.60.0), which fail govulncheck and so block build-prod of v1.6.3. The go-runner base image stays on go1.26.11: no go1.26.12 variant is published yet, and the driver binary is built with Go 1.26.12.
+
 ## [1.6.3](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.2...v1.6.3) (2026-12-12)
 
 ### Bug Fixes
