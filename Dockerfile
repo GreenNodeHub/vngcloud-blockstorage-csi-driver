@@ -15,7 +15,7 @@
 ################################################################################
 # Every default image below is pinned by digest (multi-arch index): change tag and digest together.
 # This build arg allows the specification of a custom Golang image.
-ARG GOLANG_IMAGE=docker.io/library/golang:1.26.11@sha256:4165ee6bf3b7811fd7b40373290405c83d0167dcb87ee5f29c427cdcef45ff8f
+ARG GOLANG_IMAGE=docker.io/library/golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f
 
 # The distroless image on which the CPI manager image is built.
 #

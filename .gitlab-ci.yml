@@ -83,9 +83,9 @@ stages:
   - release         # main only, manual
 
 variables:
-  GO_VERSION: "1.26.11"           # the go.mod toolchain and the Dockerfile GOLANG_IMAGE
+  GO_VERSION: "1.26.12"           # the go.mod toolchain and the Dockerfile GOLANG_IMAGE
   # digest (multi-arch index) of golang:${GO_VERSION}: change it with GO_VERSION
-  GOLANG_DIGEST: "sha256:4165ee6bf3b7811fd7b40373290405c83d0167dcb87ee5f29c427cdcef45ff8f"
+  GOLANG_DIGEST: "sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f"
   DOCKER_VERSION: "29.9.1"
   # digest of docker:${DOCKER_VERSION} (the same image as the -dind tag): change it with DOCKER_VERSION
   DOCKER_DIGEST: "sha256:3e5756e2b6dad6a5f1f5deacf0a19f9eaa2581b76ae092b2d4a118162e1d4d4e"
