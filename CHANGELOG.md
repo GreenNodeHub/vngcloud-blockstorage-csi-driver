@@ -1,3 +1,44 @@
+## [1.6.3](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.2...v1.6.3) (2026-12-12)
+
+### Bug Fixes
+
+* **deps:** bump go.opentelemetry.io/otel/sdk and trace to v1.47.0 (GO-2026-6974) ([!18](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/18), Tran Van Ty, [8b516fc](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/8b516fc7687c41b0f58da496ab53cd01a8d3384f))
+
+### Reverts
+
+* docs(dockerfile): explain why the image intentionally runs as root ([!25](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/25), Tran Van Ty, [d46bcfc](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/d46bcfc01e6837027c4af5a0e27d7872b1d9cd42))
+
+### Build System
+
+* **deps:** pin the k8s.io cri-client, cri-streaming and externaljwt staging modules to v0.36.3 ([!20](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/20), Tran Van Ty, [1f143dc](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/1f143dc7d737a993cb416374dd443bec1dfa8271))
+
+### Continuous Integration
+
+* add the review gate (claude-review-bridge, REVIEW.md) and a commit-derived dev image tag ([!16](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/16), Tran Van Ty, [4689a30](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/4689a30431b8a72bd37ee8a1a25e872c40897ed8))
+* **build-dev:** fail closed when the commit tag lookup errors; one build-dev per commit at a time ([!16](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/16), Tran Van Ty, [14c0e06](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/14c0e0607a1b62acd349a50a1b219e0b4f7e336e))
+* **build-dev:** push the commit tag once, never overwrite it ([!16](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/16), Tran Van Ty, [7c33a16](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/7c33a1683aee8ead6623dee19952b343f585a757))
+* check that the Dockerfile builds with GO_VERSION and its digest ([!12](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/12), Tran Van Ty, [677894a](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/677894ac7ac41c0d9400e8c059afc52d5e854d6c))
+  New check-build-inputs job: the go.mod toolchain is go${GO_VERSION} and the Dockerfile GOLANG_IMAGE default is exactly golang:${GO_VERSION}@${GOLANG_DIGEST}, as in the other VKS repositories.
+
+* let the release bot's tag push create the tag pipeline ([!10](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/10), Tran Van Ty, [18f7d0d](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/18f7d0d906e738544c2a1fb6a41daa1ce1f1ca2f))
+  The release job created the tag pipeline through the trigger API with CI_JOB_TOKEN. For v1.6.2 GitLab answered 422: a pipeline created with the job token cannot load the private include devsecops/security-ci, so the tag got a failed pipeline with no jobs. The release bot now reads that project (v...
+
+* one CI file for main and develop; develop pushes build the dev image ([!10](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/10), Tran Van Ty, [4ea4d62](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/4ea4d62a4c818ddfe4720fc3fdd6352f1a9c2eb9))
+  Same model as vngcloud-load-balancer-controller: main and develop carry the same .gitlab-ci.yml. A push to develop runs the checks and build-dev; Run pipeline (web or API) on a branch builds the same dev image for it. The dev image keeps the former develop path and tag (60108-vks-public/vngcloud-...
+
+* pin the build and CI images by digest ([!12](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/12), Tran Van Ty, [dda2510](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/dda2510c48cf04282c775a00f8a98b04c9b666a7))
+  Default base images of the Dockerfile (golang, go-runner, debian-base, alpine) and every CI job image (golang, alpine, docker/dind, node, the devsecops scanners) now name a multi-arch index digest next to the tag, so a re-pushed tag cannot change what CI runs or a release ships. The certificate s...
+
+* **release:** install semantic-release from a lockfile before exporting RELEASE_TOKEN ([!14](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/14), Tran Van Ty, [e139f8f](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/e139f8f7c25e1a5ce71fdb53ae5047a7d87cf096))
+  The release job ran npx --yes -p semantic-release@... -p @semantic-release/...: only the top-level versions were pinned, the transitive tree was resolved on every run without integrity hashes, and install scripts ran while GL_TOKEN/GITLAB_TOKEN already held RELEASE_TOKEN. Install the same version...
+
+* review gate only on MRs into main and develop (dev is a stale branch without REVIEW.md) ([!16](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/16), Tran Van Ty, [c32aa55](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/c32aa5534883a52dc06075ca8a72e5ca5f23ab12))
+
+### Documentation
+
+* **dockerfile:** explain why the image intentionally runs as root ([!23](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/23), vks-agent-bot, [cee6820](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/cee6820e51446182fb016a3191395b48dd14f17d))
+  The node service must mount and format block devices (mount.SafeFormatAndMount), which requires root in a privileged pod, and one image serves both the controller and the node service, so no USER directive is set. Document this so the Semgrep dockerfile.security.missing-user.missing-user finding ...
+
 ## [1.6.2](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.1...v1.6.2) (2026-11-18)
 
 ### Bug Fixes
