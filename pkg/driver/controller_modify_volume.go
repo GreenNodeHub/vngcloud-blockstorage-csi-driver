@@ -36,9 +36,15 @@ type modifyVolumeRequest struct {
 	responseChan chan modifyVolumeResponse
 }
 
-func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volume string, options *cloud.ModifyDiskOptions) error {
+// modifyVolumeWithCoalescing queues a change of size (newSizeBytes, 0 for
+// none) and/or type for one volume. ControllerExpandVolume and
+// ControllerModifyVolume both come through here, so a resize and a type change
+// on the same volume merge into one ResizeOrModifyDisk instead of racing: an
+// expand that sent the type it read earlier could undo a type change.
+func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volume string, newSizeBytes int64, options *cloud.ModifyDiskOptions) error {
 	responseChan := make(chan modifyVolumeResponse)
 	request := modifyVolumeRequest{
+		newSize:           newSizeBytes,
 		modifyDiskOptions: *options,
 		responseChan:      responseChan,
 	}
@@ -51,6 +57,11 @@ func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volu
 		if response.err != nil {
 			if errors.Is(response.err, cloud.ErrInvalidArgument) {
 				return status.Errorf(codes.InvalidArgument, "Could not modify volume %q: %v", volume, response.err)
+			}
+			// Not InvalidArgument: csi-resizer keeps retrying, and the retry
+			// after the pod stops (volume detached) does the migration.
+			if errors.Is(response.err, cloud.ErrVolumeMustBeDetached) {
+				return status.Errorf(codes.FailedPrecondition, "Could not modify volume %q: %v", volume, response.err)
 			}
 			return status.Errorf(codes.Internal, "Could not modify volume %q: %v", volume, response.err)
 		}

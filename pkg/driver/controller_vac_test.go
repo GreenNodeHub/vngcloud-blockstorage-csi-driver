@@ -2,6 +2,7 @@ package driver
 
 import (
 	lctx "context"
+	lfmt "fmt"
 	lsync "sync"
 	ltesting "testing"
 	ltime "time"
@@ -32,14 +33,15 @@ import (
 // infeasible instead of retrying forever.
 
 const (
-	vacTestVolumeID   = "vol-11111111-0000-0000-0000-000000000000"
-	vacTestZone       = "zone-b"
-	vacTestTypeName   = "nvme-iops5000"
-	vacTestTypeID     = "vtype-22222222-0000-0000-0000-000000000000"
-	vacTestSCName     = "ssd-iops3000"
-	vacTestSCTypeID   = "vtype-33333333-0000-0000-0000-000000000000"
-	vacTestUnknownKey = "iops"
-	vacTestAnnotType  = "vtype-44444444-0000-0000-0000-000000000000"
+	vacTestVolumeID    = "vol-11111111-0000-0000-0000-000000000000"
+	vacTestZone        = "zone-b"
+	vacTestTypeName    = "nvme-iops5000"
+	vacTestTypeID      = "vtype-22222222-0000-0000-0000-000000000000"
+	vacTestSCName      = "ssd-iops3000"
+	vacTestSCTypeID    = "vtype-33333333-0000-0000-0000-000000000000"
+	vacTestUnknownKey  = "iops"
+	vacTestAnnotType   = "vtype-44444444-0000-0000-0000-000000000000"
+	vacTestUnknownType = "nvme-iops9999"
 )
 
 func assertInvalidArgument(pt *ltesting.T, perr error) {
@@ -95,7 +97,10 @@ type modifyCloud struct {
 	gotVolumeGet int
 	gotZone      string
 	gotType      string
+	gotSize      int64
+	resizeCalls  int
 	lookupResult string
+	resizeErr    error
 }
 
 func (s *modifyCloud) GetVolume(_ string) (*lsentity.Volume, lserr.IError) {
@@ -114,12 +119,13 @@ func (s *modifyCloud) GetVolumeTypeIdByName(pzoneID, _ string) (string, lserr.IE
 	return s.lookupResult, nil
 }
 
-func (s *modifyCloud) ResizeOrModifyDisk(_ lctx.Context, _ string, _ int64, poptions *lscloud.ModifyDiskOptions) (int64, error) {
+func (s *modifyCloud) ResizeOrModifyDisk(_ lctx.Context, _ string, pnewSize int64, poptions *lscloud.ModifyDiskOptions) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.gotType = poptions.VolumeType
-	return 0, nil
+	s.resizeCalls++
+	s.gotType, s.gotSize = poptions.VolumeType, pnewSize
+	return 0, s.resizeErr
 }
 
 func newModifyTestService(pcloud lscloud.Cloud) *controllerService {
@@ -193,6 +199,58 @@ func TestControllerModifyVolumeRejectsUnknownKey(t *ltesting.T) {
 	assertInvalidArgument(t, err)
 }
 
+// An attached volume cannot move to another volume type zone (ssd <-> nvme).
+// Not InvalidArgument: csi-resizer must keep retrying, so the retry after the
+// pod stops migrates the detached volume.
+func TestControllerModifyVolumeNeedsDetachIsFailedPrecondition(t *ltesting.T) {
+	pcloud := &modifyCloud{resizeErr: lfmt.Errorf("%w: attached", lscloud.ErrVolumeMustBeDetached)}
+	svc := newModifyTestService(pcloud)
+
+	_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
+	if got := lstt.Code(err); got != lcodes.FailedPrecondition {
+		t.Fatalf("code = %v (%v), want FailedPrecondition", got, err)
+	}
+}
+
+// csi-resizer can expand a PVC while its VAC changes. Both go through one
+// queue per volume and reach the cloud as one call with the new size AND the
+// new type; an expand on its own path used to send the type it read before
+// the change, which could undo it.
+func TestExpandAndModifyOfOneVolumeMergeIntoOneResize(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+	svc.driverOptions.modifyVolumeRequestHandlerTimeout = 200 * ltime.Millisecond
+
+	var wg lsync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
+		errs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, err := svc.ControllerExpandVolume(lctx.Background(), &lcsi.ControllerExpandVolumeRequest{
+			VolumeId:      vacTestVolumeID,
+			CapacityRange: &lcsi.CapacityRange{RequiredBytes: 50 * createTestGiB},
+		})
+		errs <- err
+	}()
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+	}
+	if pcloud.resizeCalls != 1 || pcloud.gotType != vacTestTypeID || pcloud.gotSize != 50*createTestGiB {
+		t.Fatalf("cloud got %d resize(s), last type %q size %d; want 1 with type %q size %d",
+			pcloud.resizeCalls, pcloud.gotType, pcloud.gotSize, vacTestTypeID, 50*createTestGiB)
+	}
+}
+
 // vacCreateCloud resolves the StorageClass type and the VAC type to different
 // IDs with different minimum sizes, so a test can tell which one CreateVolume
 // used for the size check and for the create itself.
@@ -222,7 +280,7 @@ func (vacCreateCloud) GetVolumeTypeById(pid string) (*lsentity.VolumeType, lserr
 	return &lsentity.VolumeType{VolumeType: &lsdkEntity.VolumeType{Id: pid, MinSize: minSize}}, nil
 }
 
-func (s *vacCreateCloud) EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
+func (s *vacCreateCloud) EitherCreateResizeVolume(_ lctx.Context, preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
 	s.gotCreateType = preq.GetVolumeType()
 	return lsentity.NewVolume(&lsdkEntity.Volume{Id: vacTestVolumeID, Size: uint64(preq.GetSize())}), nil
 }
@@ -257,6 +315,20 @@ func TestCreateVolumeChecksMinSizeOfTheVACType(t *ltesting.T) {
 	if _, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(30*createTestGiB, map[string]string{VolumeTypeKey: vacTestTypeName})); err == nil {
 		t.Fatal("CreateVolume() = nil error, want the VAC type's minimum size to reject 30 GiB")
 	}
+
+	if pcloud.gotCreateType != "" {
+		t.Fatalf("created with type %q, want no create", pcloud.gotCreateType)
+	}
+}
+
+// A VAC naming a type the zone does not have is the user's mistake: an
+// InvalidArgument before any create, not an IaaS error.
+func TestCreateVolumeRejectsAnUnknownVACType(t *ltesting.T) {
+	pcloud := &vacCreateCloud{}
+	svc, _ := newCreateTestService(pcloud)
+
+	_, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{VolumeTypeKey: vacTestUnknownType}))
+	assertInvalidArgument(t, err)
 
 	if pcloud.gotCreateType != "" {
 		t.Fatalf("created with type %q, want no create", pcloud.gotCreateType)

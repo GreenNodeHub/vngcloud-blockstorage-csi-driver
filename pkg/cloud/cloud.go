@@ -5,7 +5,6 @@ import (
 	lfmt "fmt"
 	"strings"
 
-	ljmath "github.com/cuongpiger/joat/math"
 	lsdkClientV2 "github.com/vngcloud/vngcloud-go-sdk/v2/client"
 	lsdkEntity "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/entity"
 	lsdkErrs "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/sdk_error"
@@ -72,11 +71,11 @@ type (
 	}
 )
 
-func (s *cloud) EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
+func (s *cloud) EitherCreateResizeVolume(pctx lctx.Context, preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
 	var (
-		vol, tmpVol *lsdkEntity.Volume
-		serr        lserr.IError
-		sdkErr      lsdkErrs.IError
+		vol    *lsdkEntity.Volume
+		serr   lserr.IError
+		sdkErr lsdkErrs.IError
 	)
 
 	client, ierr := s.projectClient()
@@ -97,27 +96,22 @@ func (s *cloud) EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeReq
 	}
 
 	if vol != nil {
-		newSize := ljmath.MaxNumeric(vol.Size, uint64(preq.GetSize()))
 		newVolumeType := preq.GetVolumeType()
-		if vol.Size != newSize || vol.VolumeTypeID != newVolumeType {
-			llog.InfoS("[INFO] - EitherCreateResizeVolume: Resize the volume", "volumeID", vol.Id, "newSize", newSize, "newVolumeType", newVolumeType)
-			opt := lsdkVolumeV2.NewResizeBlockVolumeByIdRequest(vol.Id, newVolumeType, int(newSize))
-			tmpVol, sdkErr = client.VServerGateway().V2().VolumeService().ResizeBlockVolumeById(opt)
-			if sdkErr != nil {
-				// The volume already is what was asked for. The SDK returns no
-				// volume with this error, so answer with the one found by name.
-				if sdkErr.IsError(lsdkErrs.EcVServerVolumeUnchanged) {
-					return &lsentity.Volume{Volume: vol}, nil
-				}
-
-				llog.ErrorS(sdkErr.GetError(), "[ERROR] - EitherCreateResizeVolume: Failed to resize the volume", sdkErr.GetListParameters()...)
-				return nil, lserr.NewError(sdkErr)
-			}
-
-			vol = tmpVol
+		if vol.Size >= uint64(preq.GetSize()) && vol.VolumeTypeID == newVolumeType {
+			return &lsentity.Volume{Volume: vol}, nil
 		}
 
-		return &lsentity.Volume{Volume: vol}, nil
+		// The same path as ControllerModifyVolume: it migrates a type of
+		// another volume type zone (the volume is not attached yet), then
+		// waits until vServer reports the size and type asked for. The 202 of
+		// the resize alone says nothing about the outcome.
+		llog.InfoS("[INFO] - EitherCreateResizeVolume: Resize the volume", "volumeID", vol.Id, "newSize", preq.GetSize(), "newVolumeType", newVolumeType)
+		if _, err := s.ResizeOrModifyDisk(pctx, vol.Id, lsutil.GiBToBytes(preq.GetSize()), &ModifyDiskOptions{VolumeType: newVolumeType}); err != nil {
+			llog.ErrorS(err, "[ERROR] - EitherCreateResizeVolume: Failed to resize the volume", "volumeID", vol.Id)
+			return nil, lserr.NewError(new(lsdkErrs.SdkError).WithErrors(err))
+		}
+
+		return s.GetVolume(vol.Id)
 	}
 
 	llog.InfoS("[INFO] - EitherCreateResizeVolume: Create the volume", preq.GetListParameters()...)
@@ -478,7 +472,15 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 	same, sdkErr2 := s.checkSameZone(options.VolumeType, volume.VolumeTypeID)
 	if sdkErr2 != nil {
 		return 0, sdkErr2.GetError()
-	} else if !same && !volume.IsAttched() {
+	} else if !same {
+		// vServer refuses to resize an attached volume into another volume
+		// type zone ("New volume type must be same zone") and only migrates a
+		// detached one. Say so instead of sending a resize that must fail.
+		if volume.IsAttched() {
+			return 0, lfmt.Errorf("%w: volume %q is attached and type %q is in another volume type zone than %q; vServer migrates only a detached volume",
+				ErrVolumeMustBeDetached, volumeID, options.VolumeType, volume.VolumeTypeID)
+		}
+
 		// The target volume type lives in another zone => migrate before resizing.
 		if ierr := s.migrateVolumeToType(pctx, volume, volumeID, options.VolumeType); ierr != nil {
 			return 0, ierr.GetError()

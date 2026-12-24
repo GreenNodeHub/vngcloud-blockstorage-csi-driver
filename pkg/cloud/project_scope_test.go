@@ -170,7 +170,7 @@ func TestEveryCloudMethodSurfacesAnUnresolvedProject(t *ltesting.T) {
 		call func(pc Cloud) error
 	}{
 		{"EitherCreateResizeVolume", func(pc Cloud) error {
-			_, ierr := pc.EitherCreateResizeVolume(lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testVolumeType, 20))
+			_, ierr := pc.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testVolumeType, 20))
 			return ierrOf(ierr)
 		}},
 		{"GetVolumeByName", func(pc Cloud) error {

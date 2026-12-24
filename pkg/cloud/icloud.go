@@ -10,7 +10,7 @@ import (
 )
 
 type Cloud interface {
-	EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError)
+	EitherCreateResizeVolume(pctx lctx.Context, preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError)
 	GetVolumeByName(pvolName string) (*lsentity.Volume, lserr.IError)
 	GetVolume(volumeID string) (*lsentity.Volume, lserr.IError)
 	DeleteVolume(ctx lctx.Context, volID string) lserr.IError

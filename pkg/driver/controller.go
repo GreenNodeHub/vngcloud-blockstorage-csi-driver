@@ -13,6 +13,8 @@ import (
 	lvmrpc "github.com/vngcloud/vngcloud-csi-volume-modifier/pkg/rpc"
 	lsdkEntity "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/entity"
 	lsdkErrs "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/sdk_error"
+	lcodes "google.golang.org/grpc/codes"
+	lstt "google.golang.org/grpc/status"
 	lts "google.golang.org/protobuf/types/known/timestamppb"
 	lcoreV1 "k8s.io/api/core/v1"
 	lk8srecord "k8s.io/client-go/tools/record"
@@ -131,6 +133,11 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 	volumeTypeId, volSizeBytes, err := s.getVolSizeBytes(pctx, portalZone, preq, vacOpts.VolumeType)
 	if err != nil {
 		llog.ErrorS(err, "[ERROR] - CreateVolume: Failed to get volume size")
+		// A wrong type or a too small size is the request's fault: keep the
+		// InvalidArgument instead of turning it into an Internal error.
+		if lstt.Code(err) == lcodes.InvalidArgument {
+			return nil, err
+		}
 		return nil, ErrFailedToValidateVolumeSize(preq.GetName(), err)
 	}
 
@@ -280,7 +287,7 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		cvr = cvr.WithEncrypted(pvc.GetCsiEncryptedAnnotation())
 	}
 
-	newVol, sdkErr := s.cloud.EitherCreateResizeVolume(cvr.ToSdkCreateVolumeRequest())
+	newVol, sdkErr := s.cloud.EitherCreateResizeVolume(pctx, cvr.ToSdkCreateVolumeRequest())
 	if sdkErr != nil {
 		llog.ErrorS(sdkErr.GetError(), "[ERROR] - CreateVolume: failed to create volume", "errMsg", sdkErr.GetErrorMessages())
 		s.reportCreateIaaSError(pctx, preq, sdkErr)
@@ -1063,7 +1070,9 @@ func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi
 
 	llog.V(5).InfoS("ControllerExpandVolume: expanding volume", "volumeID", volumeID, "newSize", volSizeGB)
 	// Expand the volume
-	err1 := s.cloud.ExpandVolume(pctx, volumeID, volume.VolumeTypeID, volSizeGB)
+	// No type here: ResizeOrModifyDisk keeps the volume's current type, or
+	// the one a ControllerModifyVolume queued for the same volume.
+	err1 := s.modifyVolumeWithCoalescing(pctx, volumeID, lsutil.GiBToBytes(int64(volSizeGB)), &lscloud.ModifyDiskOptions{})
 	if err1 != nil {
 		llog.ErrorS(err1, "ControllerExpandVolume: failed to expand volume", "volumeID", volumeID)
 		return nil, ErrFailedToExpandVolume(volumeID, int64(volSizeGB))
@@ -1095,7 +1104,7 @@ func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.
 		return nil, err
 	}
 
-	err = s.modifyVolumeWithCoalescing(ctx, volumeID, options)
+	err = s.modifyVolumeWithCoalescing(ctx, volumeID, 0, options)
 	if err != nil {
 		llog.ErrorS(err, "ControllerModifyVolume: failed to modify volume", "volumeID", volumeID)
 		return nil, err
@@ -1232,6 +1241,12 @@ func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, pr
 	if sdkErr != nil {
 		s.reportCreateIaaSError(pctx, preq, sdkErr)
 		return "", 0, sdkErr.GetError()
+	}
+
+	// The lookup answers with the name itself when the zone has no such type:
+	// a user mistake in the StorageClass or the VAC, not an IaaS failure.
+	if volumeTypeId == volType && isVolumeTypeName(volType) {
+		return "", 0, ErrVolumeTypeNotFound(volType, zoneID)
 	}
 
 	// Get the minimum volume size allowed by the volume type

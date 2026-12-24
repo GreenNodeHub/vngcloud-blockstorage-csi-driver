@@ -45,6 +45,12 @@ var (
 		return lstt.Errorf(lcodes.InvalidArgument, "Cannot use %s with fstype %s", pkey, pfsType)
 	}
 
+	// ErrVolumeTypeNotFound: the StorageClass or VAC names a type the zone
+	// does not have. A user mistake, so not counted as an IaaS error.
+	ErrVolumeTypeNotFound = func(ptype, pzoneID string) error {
+		return lstt.Errorf(lcodes.InvalidArgument, "Volume type %q does not exist in zone %q", ptype, pzoneID)
+	}
+
 	// ErrInvalidVACParameter is an InvalidArgument on purpose: csi-resizer
 	// marks a modify that fails with it as infeasible instead of retrying.
 	ErrInvalidVACParameter = func(preason string) error {

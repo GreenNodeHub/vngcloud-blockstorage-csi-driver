@@ -1,6 +1,9 @@
 package cloud
 
 import (
+	lctx "context"
+	"encoding/json"
+	lerrors "errors"
 	lfmt "fmt"
 	lio "io"
 	lhttp "net/http"
@@ -12,56 +15,74 @@ import (
 	lsdkVolumeV2 "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/services/volume/v2"
 )
 
-// fakeVServer answers the three calls EitherCreateResizeVolume makes when a
-// volume of the requested name already exists: the IAM token, the list by
-// name, and the resize. It records the path of the resize, which carries the
-// volume ID, and the body, which carries the new volume type.
-type fakeVServer struct {
-	// unchanged makes the resize answer the way vServer does when the
-	// volume already has the requested size and type.
-	unchanged bool
+const testTypeOtherZone = "vtype-other-zone"
 
+// fakeVServer is a vServer with one volume. It answers the IAM token, the list
+// by name, the GET of the volume and of a volume type, and the resize, which
+// it applies at once. It records every resize: the path carries the volume
+// ID, the body the new type.
+type fakeVServer struct {
 	mu         lsync.Mutex
-	resizePath string
-	resizeBody string
+	size       int
+	volumeType string
+	status     string
+	resizes    []string // path + " " + body
+}
+
+func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
+	return &fakeVServer{size: 20, volumeType: pvolumeType, status: pstatus}
+}
+
+func (s *fakeVServer) volumeJSON() string {
+	return lfmt.Sprintf(`{"uuid":%q,"name":"pvc-1","size":%d,"status":%q,"volumeTypeId":%q}`,
+		testVolumeId, s.size, s.status, s.volumeType)
 }
 
 func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	switch {
 	case lstr.HasSuffix(r.URL.Path, "/auth/token"):
 		_, _ = lfmt.Fprint(w, `{"access_token":"token","expires_in":3600,"token_type":"Bearer"}`)
 	case r.Method == lhttp.MethodGet && lstr.HasSuffix(r.URL.Path, "/volumes"):
-		_, _ = lfmt.Fprintf(w, `{"page":1,"pageSize":10,"totalPage":1,"totalItem":1,"listData":[`+
-			`{"uuid":%q,"name":"pvc-1","size":20,"status":"AVAILABLE","volumeTypeId":%q}]}`,
-			testVolumeId, testTypeSource)
+		_, _ = lfmt.Fprintf(w, `{"page":1,"pageSize":10,"totalPage":1,"totalItem":1,"listData":[%s]}`, s.volumeJSON())
+	case r.Method == lhttp.MethodGet && lstr.HasSuffix(r.URL.Path, "/volumes/"+testVolumeId):
+		_, _ = lfmt.Fprintf(w, `{"data":%s}`, s.volumeJSON())
+	case r.Method == lhttp.MethodGet && lstr.Contains(r.URL.Path, "/volume_types/"):
+		id := r.URL.Path[lstr.LastIndex(r.URL.Path, "/")+1:]
+		zone := "zone-nvme"
+		if id == testTypeOtherZone {
+			zone = "zone-ssd"
+		}
+		_, _ = lfmt.Fprintf(w, `{"volumeTypes":[{"id":%q,"zoneId":%q,"minSize":1}]}`, id, zone)
 	case r.Method == lhttp.MethodPut && lstr.HasSuffix(r.URL.Path, "/resize"):
 		body, _ := lio.ReadAll(r.Body)
+		s.resizes = append(s.resizes, r.URL.Path+" "+string(body))
 
-		s.mu.Lock()
-		s.resizePath, s.resizeBody = r.URL.Path, string(body)
-		s.mu.Unlock()
-
-		if s.unchanged {
-			w.WriteHeader(lhttp.StatusBadRequest)
-			_, _ = lfmt.Fprint(w, `{"message":"Volume size or volume type must be changed"}`)
-			return
+		var req struct {
+			NewSize      int    `json:"newSize"`
+			VolumeTypeID string `json:"newVolumeTypeId"`
 		}
+		_ = json.Unmarshal(body, &req)
+		s.size, s.volumeType = req.NewSize, req.VolumeTypeID
 
 		w.WriteHeader(lhttp.StatusAccepted)
-		_, _ = lfmt.Fprintf(w, `{"data":{"uuid":%q,"name":"pvc-1","size":20,"status":"AVAILABLE","volumeTypeId":%q}}`,
-			testVolumeId, testTypeTarget)
+		_, _ = lfmt.Fprintf(w, `{"data":%s}`, s.volumeJSON())
 	default:
 		w.WriteHeader(lhttp.StatusNotFound)
 	}
 }
 
-// A CreateVolume retry can find the disk of an earlier attempt that never
-// returned. If the request now names another type - a VolumeAttributesClass
-// changed while the PVC was Pending - the disk is resized in place. The volume
-// ID must be the one in the URL: with the arguments swapped, the resize went
-// to /volumes/<type-id>/resize and failed on every retry.
+func (s *fakeVServer) gotResizes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return append([]string(nil), s.resizes...)
+}
+
 func newFakeVServerCloud(t *ltesting.T, pfake *fakeVServer) Cloud {
 	t.Helper()
 
@@ -80,37 +101,64 @@ func newFakeVServerCloud(t *ltesting.T, pfake *fakeVServer) Cloud {
 	return c
 }
 
+// A CreateVolume retry can find the disk of an earlier attempt that never
+// returned. If the request now names another type - a VolumeAttributesClass
+// changed while the PVC was Pending - the disk is resized in place, by its
+// ID (with the arguments swapped the resize went to /volumes/<type-id>), and
+// the answer is the volume as vServer reports it once the change is done.
 func TestEitherCreateResizeVolumeResizesTheExistingVolumeByItsID(t *ltesting.T) {
-	fake := new(fakeVServer)
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
 	c := newFakeVServerCloud(t, fake)
 
-	req := lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 20)
-	if _, ierr := c.EitherCreateResizeVolume(req); ierr != nil {
+	vol, ierr := c.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 30))
+	if ierr != nil {
 		t.Fatalf("EitherCreateResizeVolume() = %v, want nil", ierr.GetError())
 	}
 
-	fake.mu.Lock()
-	defer fake.mu.Unlock()
-
-	if !lstr.HasSuffix(fake.resizePath, "/volumes/"+testVolumeId+"/resize") {
-		t.Fatalf("resize went to %q, want the existing volume's ID %s in the path", fake.resizePath, testVolumeId)
+	resizes := fake.gotResizes()
+	if len(resizes) != 1 {
+		t.Fatalf("resizes = %q, want exactly one", resizes)
 	}
-	if !lstr.Contains(fake.resizeBody, testTypeTarget) {
-		t.Fatalf("resize body %q does not carry the new volume type %s", fake.resizeBody, testTypeTarget)
+	if !lstr.Contains(resizes[0], "/volumes/"+testVolumeId+"/resize ") {
+		t.Fatalf("resize %q does not go to the existing volume's ID %s", resizes[0], testVolumeId)
+	}
+	if !lstr.Contains(resizes[0], testTypeTarget) {
+		t.Fatalf("resize %q does not carry the new volume type %s", resizes[0], testTypeTarget)
+	}
+	if vol == nil || vol.Volume == nil || vol.VolumeTypeID != testTypeTarget || vol.Size != 30 {
+		t.Fatalf("EitherCreateResizeVolume() = %+v, want the volume with type %s and size 30", vol, testTypeTarget)
 	}
 }
 
-// "Unchanged" means the volume already is what the request asks for. The SDK
-// returns no volume with that error, and CreateVolume reads the ID of what
-// comes back, so the volume found by name must be returned.
-func TestEitherCreateResizeVolumeReturnsTheExistingVolumeWhenUnchanged(t *ltesting.T) {
-	c := newFakeVServerCloud(t, &fakeVServer{unchanged: true})
+// The disk already is what the request asks for: return it, no resize.
+func TestEitherCreateResizeVolumeReturnsTheExistingVolumeWhenItMatches(t *ltesting.T) {
+	fake := newFakeVServer(testTypeTarget, "AVAILABLE")
+	c := newFakeVServerCloud(t, fake)
 
-	vol, ierr := c.EitherCreateResizeVolume(lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 20))
+	vol, ierr := c.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 20))
 	if ierr != nil {
 		t.Fatalf("EitherCreateResizeVolume() = %v, want nil", ierr.GetError())
 	}
 	if vol == nil || vol.Volume == nil || vol.Id != testVolumeId {
 		t.Fatalf("EitherCreateResizeVolume() = %+v, want the existing volume %s", vol, testVolumeId)
+	}
+	if resizes := fake.gotResizes(); len(resizes) != 0 {
+		t.Fatalf("resizes = %q, want none", resizes)
+	}
+}
+
+// vServer only migrates a detached volume into another volume type zone (the
+// disk family, ssd or nvme) and answers a resize of an attached one with
+// "New volume type must be same zone". The driver says why without that call.
+func TestResizeOrModifyDiskRefusesAnotherZoneForAnAttachedVolume(t *ltesting.T) {
+	fake := newFakeVServer(testTypeSource, "IN-USE")
+	c := newFakeVServerCloud(t, fake)
+
+	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeOtherZone})
+	if !lerrors.Is(err, ErrVolumeMustBeDetached) {
+		t.Fatalf("ResizeOrModifyDisk() = %v, want ErrVolumeMustBeDetached", err)
+	}
+	if resizes := fake.gotResizes(); len(resizes) != 0 {
+		t.Fatalf("resizes = %q, want none", resizes)
 	}
 }
