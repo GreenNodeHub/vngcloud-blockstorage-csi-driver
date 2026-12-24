@@ -11,11 +11,17 @@ import (
 	lsdkVolumeV2 "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/services/volume/v2"
 	lcodes "google.golang.org/grpc/codes"
 	lstt "google.golang.org/grpc/status"
+	lcoreV1 "k8s.io/api/core/v1"
+	lmetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	lfake "k8s.io/client-go/kubernetes/fake"
+	lk8srecord "k8s.io/client-go/tools/record"
 
 	lscloud "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud"
 	lsentity "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud/entity"
 	lserr "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud/errors"
+	lsconst "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/constant"
 	lsinternal "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/driver/internal"
+	lsk8s "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/k8s"
 )
 
 // A VolumeAttributesClass reaches the driver as mutable_parameters, on
@@ -33,6 +39,7 @@ const (
 	vacTestSCName     = "ssd-iops3000"
 	vacTestSCTypeID   = "vtype-33333333-0000-0000-0000-000000000000"
 	vacTestUnknownKey = "iops"
+	vacTestAnnotType  = "vtype-44444444-0000-0000-0000-000000000000"
 )
 
 func assertInvalidArgument(pt *ltesting.T, perr error) {
@@ -262,4 +269,51 @@ func TestCreateVolumeRejectsInvalidVAC(t *ltesting.T) {
 
 	_, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{vacTestUnknownKey: "5000"}))
 	assertInvalidArgument(t, err)
+}
+
+// withAnnotatedPVC swaps the PVC the create path reads for one carrying the
+// volume-type annotation of the volume-modifier sidecar era.
+func withAnnotatedPVC(psvc *controllerService) {
+	client := lfake.NewSimpleClientset(&lcoreV1.PersistentVolumeClaim{
+		ObjectMeta: lmetav1.ObjectMeta{
+			Namespace: createTestPvcNamespace,
+			Name:      createTestPvcName,
+			Annotations: map[string]string{
+				lsconst.VngCloudCsiDriverNameAnnotation + "/" + lsconst.VolumeTypeAnnotation: vacTestAnnotType,
+			},
+		},
+	})
+	psvc.k8sClient = lsk8s.NewKubernetes(client, lk8srecord.NewFakeRecorder(20))
+}
+
+// A PVC can keep the old annotation (a StatefulSet template from the sidecar
+// days) and name a VAC too. The disk must be the VAC's type: csi-provisioner
+// records the VAC as applied, so csi-resizer would never fix a mismatch.
+func TestCreateVolumeVACTypeWinsOverTheVolumeTypeAnnotation(t *ltesting.T) {
+	pcloud := &vacCreateCloud{}
+	svc, _ := newCreateTestService(pcloud)
+	withAnnotatedPVC(svc)
+
+	if _, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{VolumeTypeKey: vacTestTypeName})); err != nil {
+		t.Fatalf("CreateVolume() = %v, want nil", err)
+	}
+
+	if pcloud.gotCreateType != vacTestTypeID {
+		t.Fatalf("created with type %q, want the VAC type's ID %q", pcloud.gotCreateType, vacTestTypeID)
+	}
+}
+
+// Without a VAC the annotation keeps working as before.
+func TestCreateVolumeKeepsTheVolumeTypeAnnotationWithoutVAC(t *ltesting.T) {
+	pcloud := &vacCreateCloud{}
+	svc, _ := newCreateTestService(pcloud)
+	withAnnotatedPVC(svc)
+
+	if _, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, nil)); err != nil {
+		t.Fatalf("CreateVolume() = %v, want nil", err)
+	}
+
+	if pcloud.gotCreateType != vacTestAnnotType {
+		t.Fatalf("created with type %q, want the annotation's %q", pcloud.gotCreateType, vacTestAnnotType)
+	}
 }

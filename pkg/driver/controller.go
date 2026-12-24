@@ -268,7 +268,12 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		return nil, ierr.GetError()
 	}
 
-	cvr = cvr.WithVolumeTypeID(pvc.GetCsiVolumeTypeAnnotation())
+	// The volume-type annotation predates VolumeAttributesClass. A VAC wins:
+	// csi-provisioner records it as applied, so a disk of another type would
+	// never be corrected by csi-resizer.
+	if vacOpts.VolumeType == "" {
+		cvr = cvr.WithVolumeTypeID(pvc.GetCsiVolumeTypeAnnotation())
+	}
 
 	// Check if the PVC annotations include the encrypted key
 	if pvc.GetCsiEncryptedAnnotation() != "" {
@@ -1197,10 +1202,11 @@ func (s *controllerService) getClusterID() string {
 // getVolSizeBytes takes pctx only so the three IaaS lookups below can report
 // their own failures - each of them used to discard the lserr.IError with
 // GetError(), which threw away the only thing the classifier can read.
-// getVolSizeBytes resolves the volume type the disk is created with - the
+// getVolSizeBytes resolves the volume type of the request - the
 // VolumeAttributesClass type when there is one, else the StorageClass type,
 // else the project default - and checks the requested size against that
-// type's minimum.
+// type's minimum. Without a VAC, CreateVolume may still swap the type for the
+// PVC's volume-type annotation afterwards, as it did before VACs.
 func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, preq *lcsi.CreateVolumeRequest, pvacType string) (volumeTypeId string, volSizeBytes int64, err error) {
 	// get the volume size that user provided
 	if preq.GetCapacityRange() != nil {
