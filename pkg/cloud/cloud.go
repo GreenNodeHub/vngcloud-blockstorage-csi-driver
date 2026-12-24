@@ -101,7 +101,7 @@ func (s *cloud) EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeReq
 		newVolumeType := preq.GetVolumeType()
 		if vol.Size != newSize || vol.VolumeTypeID != newVolumeType {
 			llog.InfoS("[INFO] - EitherCreateResizeVolume: Resize the volume", "volumeID", vol.Id, "newSize", newSize, "newVolumeType", newVolumeType)
-			opt := lsdkVolumeV2.NewResizeBlockVolumeByIdRequest(newVolumeType, vol.Id, int(newSize))
+			opt := lsdkVolumeV2.NewResizeBlockVolumeByIdRequest(vol.Id, newVolumeType, int(newSize))
 			tmpVol, sdkErr = client.VServerGateway().V2().VolumeService().ResizeBlockVolumeById(opt)
 			if sdkErr != nil {
 				if sdkErr.IsError(lsdkErrs.EcVServerVolumeUnchanged) {
