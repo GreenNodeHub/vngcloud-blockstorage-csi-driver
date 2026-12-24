@@ -1070,9 +1070,18 @@ func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi
 
 	llog.V(5).InfoS("ControllerExpandVolume: expanding volume", "volumeID", volumeID, "newSize", volSizeGB)
 	// Expand the volume
-	// No type here: ResizeOrModifyDisk keeps the volume's current type, or
-	// the one a ControllerModifyVolume queued for the same volume.
-	err1 := s.modifyVolumeWithCoalescing(pctx, volumeID, lsutil.GiBToBytes(int64(volSizeGB)), &lscloud.ModifyDiskOptions{})
+	// Under the volume's resize lock and with no type: ResizeOrModifyDisk then
+	// keeps the type it reads, after any type change of a
+	// ControllerModifyVolume has settled. Sending volume.VolumeTypeID, read
+	// before the lock, could undo such a change.
+	unlock, lockErr := s.modifyVolumeManager.lockVolume(pctx, volumeID)
+	if lockErr != nil {
+		llog.ErrorS(lockErr, "ControllerExpandVolume: a type change of the volume is still running", "volumeID", volumeID)
+		return nil, ErrFailedToExpandVolume(volumeID, int64(volSizeGB))
+	}
+	defer unlock()
+
+	err1 := s.cloud.ExpandVolume(pctx, volumeID, "", volSizeGB)
 	if err1 != nil {
 		llog.ErrorS(err1, "ControllerExpandVolume: failed to expand volume", "volumeID", volumeID)
 		return nil, ErrFailedToExpandVolume(volumeID, int64(volSizeGB))
@@ -1104,7 +1113,7 @@ func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.
 		return nil, err
 	}
 
-	err = s.modifyVolumeWithCoalescing(ctx, volumeID, 0, options)
+	err = s.modifyVolumeWithCoalescing(ctx, volumeID, options)
 	if err != nil {
 		llog.ErrorS(err, "ControllerModifyVolume: failed to modify volume", "volumeID", volumeID)
 		return nil, err

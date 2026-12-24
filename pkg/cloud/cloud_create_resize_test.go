@@ -26,7 +26,12 @@ type fakeVServer struct {
 	size       int
 	volumeType string
 	status     string
-	resizes    []string // path + " " + body
+	serverID   string
+	// ignoreResize accepts a resize (202) but leaves the volume as it was,
+	// the way an asynchronous change that failed on vServer looks.
+	ignoreResize bool
+	resizes      []string // path + " " + body
+	migrates     []string
 }
 
 func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
@@ -34,8 +39,8 @@ func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
 }
 
 func (s *fakeVServer) volumeJSON() string {
-	return lfmt.Sprintf(`{"uuid":%q,"name":"pvc-1","size":%d,"status":%q,"volumeTypeId":%q}`,
-		testVolumeId, s.size, s.status, s.volumeType)
+	return lfmt.Sprintf(`{"uuid":%q,"name":"pvc-1","size":%d,"status":%q,"volumeTypeId":%q,"serverId":%q}`,
+		testVolumeId, s.size, s.status, s.volumeType, s.serverID)
 }
 
 func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
@@ -67,13 +72,25 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 			VolumeTypeID string `json:"newVolumeTypeId"`
 		}
 		_ = json.Unmarshal(body, &req)
-		s.size, s.volumeType = req.NewSize, req.VolumeTypeID
+		if !s.ignoreResize {
+			s.size, s.volumeType = req.NewSize, req.VolumeTypeID
+		}
 
 		w.WriteHeader(lhttp.StatusAccepted)
 		_, _ = lfmt.Fprintf(w, `{"data":%s}`, s.volumeJSON())
+	case lstr.HasSuffix(r.URL.Path, "/change-device-type"):
+		s.migrates = append(s.migrates, r.URL.Path)
+		w.WriteHeader(lhttp.StatusInternalServerError)
 	default:
 		w.WriteHeader(lhttp.StatusNotFound)
 	}
+}
+
+func (s *fakeVServer) gotMigrates() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return append([]string(nil), s.migrates...)
 }
 
 func (s *fakeVServer) gotResizes() []string {
@@ -160,5 +177,34 @@ func TestResizeOrModifyDiskRefusesAnotherZoneForAnAttachedVolume(t *ltesting.T) 
 	}
 	if resizes := fake.gotResizes(); len(resizes) != 0 {
 		t.Fatalf("resizes = %q, want none", resizes)
+	}
+}
+
+// vServer accepts the resize (202) and then does not get there: the retry
+// must not report the volume as created with the size and type asked for.
+func TestEitherCreateResizeVolumeFailsWhenTheVolumeDoesNotReachTheTarget(t *ltesting.T) {
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	fake.ignoreResize = true
+	c := newFakeVServerCloud(t, fake)
+
+	if vol, ierr := c.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 30)); ierr == nil {
+		t.Fatalf("EitherCreateResizeVolume() = %+v, nil error; want an error for a volume still on %s", vol, testTypeSource)
+	}
+}
+
+// IaaS can report a detached volume as AVAILABLE with the VmId of its last
+// server. That volume is detached: it goes to the migration, not to
+// ErrVolumeMustBeDetached, which would hold the change forever.
+func TestResizeOrModifyDiskMigratesAnAvailableVolumeWithAStaleVmId(t *ltesting.T) {
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	fake.serverID = "ins-stale"
+	c := newFakeVServerCloud(t, fake)
+
+	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeOtherZone})
+	if lerrors.Is(err, ErrVolumeMustBeDetached) {
+		t.Fatalf("ResizeOrModifyDisk() = %v, want the migration to be tried", err)
+	}
+	if migrates := fake.gotMigrates(); len(migrates) != 1 {
+		t.Fatalf("migrates = %q, want one", migrates)
 	}
 }

@@ -476,7 +476,9 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 		// vServer refuses to resize an attached volume into another volume
 		// type zone ("New volume type must be same zone") and only migrates a
 		// detached one. Say so instead of sending a resize that must fail.
-		if volume.IsAttched() {
+		// AVAILABLE counts as detached even with a stale VmId, as in
+		// isDetachedFrom.
+		if volume.IsAttched() && !volume.IsAvailable() {
 			return 0, lfmt.Errorf("%w: volume %q is attached and type %q is in another volume type zone than %q; vServer migrates only a detached volume",
 				ErrVolumeMustBeDetached, volumeID, options.VolumeType, volume.VolumeTypeID)
 		}

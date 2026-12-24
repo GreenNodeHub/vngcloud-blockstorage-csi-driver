@@ -16,6 +16,25 @@ import (
 
 type modifyVolumeManager struct {
 	requestHandlerMap sync.Map
+	// resizeLocks holds one chan struct{} (capacity 1) per volume: a resize
+	// (ControllerExpandVolume) and a type change (an executed
+	// ControllerModifyVolume) of the same volume never run at once, so an
+	// expand reads the volume type only after a type change has settled.
+	resizeLocks sync.Map
+}
+
+// lockVolume waits for the resize lock of a volume, or for ctx. The returned
+// func releases it.
+func (m *modifyVolumeManager) lockVolume(ctx context.Context, volumeID string) (func(), error) {
+	v, _ := m.resizeLocks.LoadOrStore(volumeID, make(chan struct{}, 1))
+	lock := v.(chan struct{})
+
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func newModifyVolumeManager() *modifyVolumeManager {
@@ -36,15 +55,9 @@ type modifyVolumeRequest struct {
 	responseChan chan modifyVolumeResponse
 }
 
-// modifyVolumeWithCoalescing queues a change of size (newSizeBytes, 0 for
-// none) and/or type for one volume. ControllerExpandVolume and
-// ControllerModifyVolume both come through here, so a resize and a type change
-// on the same volume merge into one ResizeOrModifyDisk instead of racing: an
-// expand that sent the type it read earlier could undo a type change.
-func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volume string, newSizeBytes int64, options *cloud.ModifyDiskOptions) error {
+func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volume string, options *cloud.ModifyDiskOptions) error {
 	responseChan := make(chan modifyVolumeResponse)
 	request := modifyVolumeRequest{
-		newSize:           newSizeBytes,
 		modifyDiskOptions: *options,
 		responseChan:      responseChan,
 	}
@@ -79,14 +92,24 @@ func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volu
 // to the goroutine for the volume via the receiving channel.
 // Note that each volume with inflight requests has their own goroutine which follows timeout schedule of their own.
 func (s *controllerService) addModifyVolumeRequest(volumeID string, r *modifyVolumeRequest) {
-	requestHandler := newModifyVolumeRequestHandler(volumeID, r)
-	handler, loaded := s.modifyVolumeManager.requestHandlerMap.LoadOrStore(volumeID, requestHandler)
-	if loaded {
+	for {
+		requestHandler := newModifyVolumeRequestHandler(volumeID, r)
+		handler, loaded := s.modifyVolumeManager.requestHandlerMap.LoadOrStore(volumeID, requestHandler)
+		if !loaded {
+			responseChans := []chan modifyVolumeResponse{r.responseChan}
+			go s.processModifyVolumeRequests(&requestHandler, responseChans)
+			return
+		}
+
+		// The handler may have closed its window between the lookup and the
+		// send: then nobody receives, and a plain send blocked forever.
 		h := handler.(modifyVolumeRequestHandler)
-		h.requestChan <- r
-	} else {
-		responseChans := []chan modifyVolumeResponse{r.responseChan}
-		go s.processModifyVolumeRequests(&requestHandler, responseChans)
+		select {
+		case h.requestChan <- r:
+			return
+		case <-h.done:
+			s.modifyVolumeManager.requestHandlerMap.CompareAndDelete(volumeID, h)
+		}
 	}
 }
 
@@ -94,6 +117,7 @@ func newModifyVolumeRequestHandler(volumeID string, request *modifyVolumeRequest
 	requestChan := make(chan *modifyVolumeRequest)
 	return modifyVolumeRequestHandler{
 		requestChan:   requestChan,
+		done:          make(chan struct{}),
 		mergedRequest: request,
 		volumeID:      volumeID,
 	}
@@ -105,6 +129,8 @@ type modifyVolumeRequestHandler struct {
 	mergedRequest *modifyVolumeRequest
 	// Channel for sending requests to the goroutine for the volume
 	requestChan chan *modifyVolumeRequest
+	// Closed once the handler takes no more requests
+	done chan struct{}
 }
 
 func (s *controllerService) processModifyVolumeRequests(h *modifyVolumeRequestHandler, responseChans []chan modifyVolumeResponse) {
@@ -135,6 +161,7 @@ func (s *controllerService) processModifyVolumeRequests(h *modifyVolumeRequestHa
 					loop = false
 				}
 			}
+			close(h.done)
 			actualSizeGiB, err := s.executeModifyVolumeRequest(h.volumeID, h.mergedRequest)
 			for _, c := range responseChans {
 				select {
@@ -179,6 +206,12 @@ func (s *controllerService) executeModifyVolumeRequest(volumeID string, req *mod
 	// minutes.
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeoutModifyChannel)
 	defer cancel()
+
+	unlock, err := s.modifyVolumeManager.lockVolume(ctx, volumeID)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 
 	actualSizeGiB, err := s.cloud.ResizeOrModifyDisk(ctx, volumeID, req.newSize, &req.modifyDiskOptions)
 	if err != nil {

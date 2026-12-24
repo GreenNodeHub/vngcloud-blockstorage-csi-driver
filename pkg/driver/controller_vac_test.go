@@ -212,42 +212,120 @@ func TestControllerModifyVolumeNeedsDetachIsFailedPrecondition(t *ltesting.T) {
 	}
 }
 
-// csi-resizer can expand a PVC while its VAC changes. Both go through one
-// queue per volume and reach the cloud as one call with the new size AND the
-// new type; an expand on its own path used to send the type it read before
-// the change, which could undo it.
-func TestExpandAndModifyOfOneVolumeMergeIntoOneResize(t *ltesting.T) {
+func (s *modifyCloud) ExpandVolume(_ lctx.Context, _, pvolumeTypeID string, pnewSizeGiB uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.resizeCalls++
+	s.gotType, s.gotSize = pvolumeTypeID, int64(pnewSizeGiB)
+	return nil
+}
+
+func (s *modifyCloud) calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.resizeCalls
+}
+
+func expandRequest() *lcsi.ControllerExpandVolumeRequest {
+	return &lcsi.ControllerExpandVolumeRequest{
+		VolumeId:      vacTestVolumeID,
+		CapacityRange: &lcsi.CapacityRange{RequiredBytes: 50 * createTestGiB},
+	}
+}
+
+// An expand sends no type: the cloud keeps the type it reads at that moment.
+// Sending the type read at the start of the RPC could undo a VAC change made
+// in between.
+func TestControllerExpandVolumeKeepsTheCurrentType(t *ltesting.T) {
 	pcloud := &modifyCloud{}
 	svc := newModifyTestService(pcloud)
-	svc.driverOptions.modifyVolumeRequestHandlerTimeout = 200 * ltime.Millisecond
 
-	var wg lsync.WaitGroup
-	errs := make(chan error, 2)
-	wg.Add(2)
+	if _, err := svc.ControllerExpandVolume(lctx.Background(), expandRequest()); err != nil {
+		t.Fatalf("ControllerExpandVolume() = %v, want nil", err)
+	}
+	if pcloud.resizeCalls != 1 || pcloud.gotType != "" || pcloud.gotSize != 50 {
+		t.Fatalf("cloud got %d expand(s), type %q size %d GiB; want 1 with no type and 50 GiB", pcloud.resizeCalls, pcloud.gotType, pcloud.gotSize)
+	}
+}
+
+// A type change of the volume holds its resize lock until vServer reports the
+// new type; an expand that comes in meanwhile waits, then reads that type.
+func TestControllerExpandVolumeWaitsForATypeChange(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+
+	unlock, err := svc.modifyVolumeManager.lockVolume(lctx.Background(), vacTestVolumeID)
+	if err != nil {
+		t.Fatalf("lockVolume() = %v", err)
+	}
+
+	errs := make(chan error, 1)
 	go func() {
-		defer wg.Done()
+		_, err := svc.ControllerExpandVolume(lctx.Background(), expandRequest())
+		errs <- err
+	}()
+
+	ltime.Sleep(50 * ltime.Millisecond)
+	if n := pcloud.calls(); n != 0 {
+		t.Fatalf("expand reached the cloud %d time(s) while a type change held the lock, want 0", n)
+	}
+
+	unlock()
+	if err := <-errs; err != nil {
+		t.Fatalf("ControllerExpandVolume() = %v, want nil", err)
+	}
+	if n := pcloud.calls(); n != 1 {
+		t.Fatalf("expand reached the cloud %d time(s) after the lock was released, want 1", n)
+	}
+}
+
+// The wait is bounded by the RPC: csi-resizer retries, the cloud is not called.
+func TestControllerExpandVolumeGivesUpWhenTheLockStaysBusy(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+
+	unlock, err := svc.modifyVolumeManager.lockVolume(lctx.Background(), vacTestVolumeID)
+	if err != nil {
+		t.Fatalf("lockVolume() = %v", err)
+	}
+	defer unlock()
+
+	ctx, cancel := lctx.WithTimeout(lctx.Background(), 50*ltime.Millisecond)
+	defer cancel()
+
+	if _, err := svc.ControllerExpandVolume(ctx, expandRequest()); err == nil {
+		t.Fatal("ControllerExpandVolume() = nil, want an error while the lock is held")
+	}
+	if n := pcloud.calls(); n != 0 {
+		t.Fatalf("expand reached the cloud %d time(s), want 0", n)
+	}
+}
+
+// A request that finds a handler which already closed its window must not
+// block on a send nobody receives: it starts a new handler.
+func TestControllerModifyVolumeDoesNotBlockOnAClosedHandler(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+
+	stale := newModifyVolumeRequestHandler(vacTestVolumeID, &modifyVolumeRequest{})
+	close(stale.done)
+	svc.modifyVolumeManager.requestHandlerMap.Store(vacTestVolumeID, stale)
+
+	errs := make(chan error, 1)
+	go func() {
 		_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
 		errs <- err
 	}()
-	go func() {
-		defer wg.Done()
-		_, err := svc.ControllerExpandVolume(lctx.Background(), &lcsi.ControllerExpandVolumeRequest{
-			VolumeId:      vacTestVolumeID,
-			CapacityRange: &lcsi.CapacityRange{RequiredBytes: 50 * createTestGiB},
-		})
-		errs <- err
-	}()
-	wg.Wait()
-	close(errs)
 
-	for err := range errs {
+	select {
+	case err := <-errs:
 		if err != nil {
-			t.Fatalf("err = %v, want nil", err)
+			t.Fatalf("ControllerModifyVolume() = %v, want nil", err)
 		}
-	}
-	if pcloud.resizeCalls != 1 || pcloud.gotType != vacTestTypeID || pcloud.gotSize != 50*createTestGiB {
-		t.Fatalf("cloud got %d resize(s), last type %q size %d; want 1 with type %q size %d",
-			pcloud.resizeCalls, pcloud.gotType, pcloud.gotSize, vacTestTypeID, 50*createTestGiB)
+	case <-ltime.After(2 * ltime.Second):
+		t.Fatal("ControllerModifyVolume() still blocked on a handler that took no more requests")
 	}
 }
 
@@ -312,9 +390,8 @@ func TestCreateVolumeChecksMinSizeOfTheVACType(t *ltesting.T) {
 	pcloud := &vacCreateCloud{}
 	svc, _ := newCreateTestService(pcloud)
 
-	if _, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(30*createTestGiB, map[string]string{VolumeTypeKey: vacTestTypeName})); err == nil {
-		t.Fatal("CreateVolume() = nil error, want the VAC type's minimum size to reject 30 GiB")
-	}
+	_, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(30*createTestGiB, map[string]string{VolumeTypeKey: vacTestTypeName}))
+	assertInvalidArgument(t, err)
 
 	if pcloud.gotCreateType != "" {
 		t.Fatalf("created with type %q, want no create", pcloud.gotCreateType)
