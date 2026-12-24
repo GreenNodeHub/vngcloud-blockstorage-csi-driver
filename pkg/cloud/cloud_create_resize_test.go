@@ -17,6 +17,10 @@ import (
 // name, and the resize. It records the path of the resize, which carries the
 // volume ID, and the body, which carries the new volume type.
 type fakeVServer struct {
+	// unchanged makes the resize answer the way vServer does when the
+	// volume already has the requested size and type.
+	unchanged bool
+
 	mu         lsync.Mutex
 	resizePath string
 	resizeBody string
@@ -39,6 +43,12 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 		s.resizePath, s.resizeBody = r.URL.Path, string(body)
 		s.mu.Unlock()
 
+		if s.unchanged {
+			w.WriteHeader(lhttp.StatusBadRequest)
+			_, _ = lfmt.Fprint(w, `{"message":"Volume size or volume type must be changed"}`)
+			return
+		}
+
 		w.WriteHeader(lhttp.StatusAccepted)
 		_, _ = lfmt.Fprintf(w, `{"data":{"uuid":%q,"name":"pvc-1","size":20,"status":"AVAILABLE","volumeTypeId":%q}}`,
 			testVolumeId, testTypeTarget)
@@ -52,10 +62,11 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 // changed while the PVC was Pending - the disk is resized in place. The volume
 // ID must be the one in the URL: with the arguments swapped, the resize went
 // to /volumes/<type-id>/resize and failed on every retry.
-func TestEitherCreateResizeVolumeResizesTheExistingVolumeByItsID(t *ltesting.T) {
-	fake := new(fakeVServer)
-	srv := lhttptest.NewServer(fake)
-	defer srv.Close()
+func newFakeVServerCloud(t *ltesting.T, pfake *fakeVServer) Cloud {
+	t.Helper()
+
+	srv := lhttptest.NewServer(pfake)
+	t.Cleanup(srv.Close)
 
 	prev := DefaultPortalLookup
 	DefaultPortalLookup = new(portalLookupStub).lookup
@@ -65,6 +76,13 @@ func TestEitherCreateResizeVolumeResizesTheExistingVolumeByItsID(t *ltesting.T) 
 	if err != nil {
 		t.Fatalf("NewCloud() = %v", err)
 	}
+
+	return c
+}
+
+func TestEitherCreateResizeVolumeResizesTheExistingVolumeByItsID(t *ltesting.T) {
+	fake := new(fakeVServer)
+	c := newFakeVServerCloud(t, fake)
 
 	req := lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 20)
 	if _, ierr := c.EitherCreateResizeVolume(req); ierr != nil {
@@ -79,5 +97,20 @@ func TestEitherCreateResizeVolumeResizesTheExistingVolumeByItsID(t *ltesting.T) 
 	}
 	if !lstr.Contains(fake.resizeBody, testTypeTarget) {
 		t.Fatalf("resize body %q does not carry the new volume type %s", fake.resizeBody, testTypeTarget)
+	}
+}
+
+// "Unchanged" means the volume already is what the request asks for. The SDK
+// returns no volume with that error, and CreateVolume reads the ID of what
+// comes back, so the volume found by name must be returned.
+func TestEitherCreateResizeVolumeReturnsTheExistingVolumeWhenUnchanged(t *ltesting.T) {
+	c := newFakeVServerCloud(t, &fakeVServer{unchanged: true})
+
+	vol, ierr := c.EitherCreateResizeVolume(lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 20))
+	if ierr != nil {
+		t.Fatalf("EitherCreateResizeVolume() = %v, want nil", ierr.GetError())
+	}
+	if vol == nil || vol.Volume == nil || vol.Id != testVolumeId {
+		t.Fatalf("EitherCreateResizeVolume() = %+v, want the existing volume %s", vol, testVolumeId)
 	}
 }

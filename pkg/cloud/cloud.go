@@ -104,8 +104,10 @@ func (s *cloud) EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeReq
 			opt := lsdkVolumeV2.NewResizeBlockVolumeByIdRequest(vol.Id, newVolumeType, int(newSize))
 			tmpVol, sdkErr = client.VServerGateway().V2().VolumeService().ResizeBlockVolumeById(opt)
 			if sdkErr != nil {
+				// The volume already is what was asked for. The SDK returns no
+				// volume with this error, so answer with the one found by name.
 				if sdkErr.IsError(lsdkErrs.EcVServerVolumeUnchanged) {
-					return &lsentity.Volume{Volume: tmpVol}, nil
+					return &lsentity.Volume{Volume: vol}, nil
 				}
 
 				llog.ErrorS(sdkErr.GetError(), "[ERROR] - EitherCreateResizeVolume: Failed to resize the volume", sdkErr.GetListParameters()...)
