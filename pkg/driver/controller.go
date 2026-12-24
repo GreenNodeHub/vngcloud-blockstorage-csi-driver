@@ -99,6 +99,14 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		return nil, err
 	}
 
+	vacOpts, err := parseVACMutableParameters(preq.GetMutableParameters())
+	if err != nil {
+		llog.ErrorS(err, "[ERROR] - CreateVolume: Invalid VolumeAttributesClass", "volumeName", preq.GetName())
+		ns, name := getCreateVolumeRequestNamespacedName(preq)
+		s.k8sClient.PersistentVolumeClaimEventWarning(pctx, ns, name, "CsiCreateVolumeInvalidRequest", err.Error())
+		return nil, err
+	}
+
 	volName := preq.GetName()              // get the name of the volume, always in the format of pvc-<random-uuid>
 	volCap := preq.GetVolumeCapabilities() // get volume capabilities
 	multiAttach := isMultiAttach(volCap)   // check if the volume is multi-attach, true if multi-attach, false otherwise
@@ -120,7 +128,7 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 	llog.V(5).InfoS("[INFO] - CreateVolume: availability zone", "portalZone", portalZone)
 
 	// Validate volume size, if volume size is less than the default volume size of cloud provider, set it to the default volume size
-	volumeTypeId, volSizeBytes, err := s.getVolSizeBytes(pctx, portalZone, preq)
+	volumeTypeId, volSizeBytes, err := s.getVolSizeBytes(pctx, portalZone, preq, vacOpts.VolumeType)
 	if err != nil {
 		llog.ErrorS(err, "[ERROR] - CreateVolume: Failed to get volume size")
 		return nil, ErrFailedToValidateVolumeSize(preq.GetName(), err)
@@ -220,7 +228,6 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		}
 	}
 
-	modifyOpts, _ := parseModifyVolumeParameters(preq.GetMutableParameters())
 	volumeSource := preq.GetVolumeContentSource()
 	if volumeSource != nil {
 		if _, ok := volumeSource.GetType().(*lcsi.VolumeContentSource_Snapshot); !ok {
@@ -250,7 +257,6 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 	cvr = cvr.WithVolumeName(volName).
 		WithMultiAttach(multiAttach).
 		WithVolumeSize(uint64(lsutil.RoundUpSize(volSizeBytes, 1024*1024*1024))).
-		WithVolumeTypeID(modifyOpts.VolumeType).
 		WithClusterID(s.getClusterID())
 
 	// Get the proper PVC from the API server
@@ -1073,9 +1079,14 @@ func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.
 		return nil, ErrVolumeIDNotProvided
 	}
 
-	options, err := parseModifyVolumeParameters(preq.GetMutableParameters())
+	options, err := parseVACMutableParameters(preq.GetMutableParameters())
 	if err != nil {
 		llog.ErrorS(err, "ControllerModifyVolume: invalid request")
+		return nil, err
+	}
+
+	if err = s.resolveVACVolumeType(volumeID, options); err != nil {
+		llog.ErrorS(err, "ControllerModifyVolume: failed to resolve the volume type", "volumeID", volumeID)
 		return nil, err
 	}
 
@@ -1086,6 +1097,35 @@ func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.
 	}
 
 	return &lcsi.ControllerModifyVolumeResponse{}, nil
+}
+
+// resolveVACVolumeType turns a volume type name from a VolumeAttributesClass
+// into the type ID the resize API needs. A name only means something inside
+// one zone, the volume's, so it costs one GetVolume; an ID is passed through
+// without any call.
+func (s *controllerService) resolveVACVolumeType(pvolumeID string, poptions *lscloud.ModifyDiskOptions) error {
+	if poptions.VolumeType == "" || lstr.HasPrefix(poptions.VolumeType, volumeTypeIDPrefix) {
+		return nil
+	}
+
+	volume, ierr := s.cloud.GetVolume(pvolumeID)
+	if ierr != nil {
+		llog.ErrorS(ierr.GetError(), "resolveVACVolumeType: failed to get volume", "volumeID", pvolumeID)
+		return ErrFailedToGetVolume(pvolumeID)
+	}
+
+	typeID, ierr := s.cloud.GetVolumeTypeIdByName(volume.ZoneId, poptions.VolumeType)
+	if ierr != nil {
+		return ierr.GetError()
+	}
+
+	// The lookup answers with the name itself when the zone has no such type.
+	if typeID == poptions.VolumeType {
+		return ErrInvalidVACParameter(lfmt.Sprintf("volume type %q does not exist in the volume's zone", poptions.VolumeType))
+	}
+
+	poptions.VolumeType = typeID
+	return nil
 }
 
 func (s *controllerService) ModifyVolumeProperties(pctx lctx.Context, preq *lvmrpc.ModifyVolumePropertiesRequest) (*lvmrpc.ModifyVolumePropertiesResponse, error) {
@@ -1157,7 +1197,11 @@ func (s *controllerService) getClusterID() string {
 // getVolSizeBytes takes pctx only so the three IaaS lookups below can report
 // their own failures - each of them used to discard the lserr.IError with
 // GetError(), which threw away the only thing the classifier can read.
-func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, preq *lcsi.CreateVolumeRequest) (volumeTypeId string, volSizeBytes int64, err error) {
+// getVolSizeBytes resolves the volume type the disk is created with - the
+// VolumeAttributesClass type when there is one, else the StorageClass type,
+// else the project default - and checks the requested size against that
+// type's minimum.
+func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, preq *lcsi.CreateVolumeRequest, pvacType string) (volumeTypeId string, volSizeBytes int64, err error) {
 	// get the volume size that user provided
 	if preq.GetCapacityRange() != nil {
 		volSizeBytes = preq.GetCapacityRange().GetRequiredBytes()
@@ -1165,6 +1209,9 @@ func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, pr
 
 	// Get the volume type that user specified in the StorageClass
 	volType, ok := preq.GetParameters()[VolumeTypeKey]
+	if pvacType != "" {
+		volType, ok = pvacType, true
+	}
 	if !ok {
 		// If the user forget to specify the volume type, get the default volume type
 		tmpVolType, sdkErr := s.cloud.GetDefaultVolumeType()

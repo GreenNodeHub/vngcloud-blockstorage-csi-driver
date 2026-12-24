@@ -116,6 +116,38 @@ func parseModifyVolumeParameters(params map[string]string) (*cloud.ModifyDiskOpt
 	return &options, nil
 }
 
+// parseVACMutableParameters reads the mutable_parameters a VolumeAttributesClass
+// sends on CreateVolume and ControllerModifyVolume. The volume type may come
+// under "type" (the StorageClass key) or "volume-type" (the old annotation
+// key), as a name such as ssd-iops3000 or as a type ID.
+//
+// Unlike parseModifyVolumeParameters, which serves the volume-modifier
+// sidecar and ignores what it does not know, this refuses an unknown key, an
+// empty value and two keys that disagree: a VAC that is silently half-applied
+// leaves the PVC reporting a class the disk does not have.
+func parseVACMutableParameters(params map[string]string) (*cloud.ModifyDiskOptions, error) {
+	options := cloud.ModifyDiskOptions{}
+
+	for key, value := range params {
+		switch key {
+		case VolumeTypeKey, AnnotationModificationKeyVolumeType:
+			if value == "" {
+				return nil, ErrInvalidVACParameter(fmt.Sprintf("%s is empty", key))
+			}
+			if options.VolumeType != "" && options.VolumeType != value {
+				return nil, ErrInvalidVACParameter(fmt.Sprintf("%s and %s name different volume types",
+					VolumeTypeKey, AnnotationModificationKeyVolumeType))
+			}
+			options.VolumeType = value
+		default:
+			return nil, ErrInvalidVACParameter(fmt.Sprintf("unsupported key %q, supported: %s, %s",
+				key, VolumeTypeKey, AnnotationModificationKeyVolumeType))
+		}
+	}
+
+	return &options, nil
+}
+
 func validateDeleteVolumeRequest(req *lcsi.DeleteVolumeRequest) error {
 	if len(req.GetVolumeId()) < 1 {
 		return ErrVolumeIDNotProvided

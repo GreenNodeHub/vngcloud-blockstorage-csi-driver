@@ -88,6 +88,10 @@ const (
 	IsPoc = "ispoc"
 
 	AnnotationModificationKeyVolumeType = "volume-type"
+
+	// volumeTypeIDPrefix starts every vServer volume type ID
+	// (vtype-<uuid>); a VAC value without it is a type name.
+	volumeTypeIDPrefix = "vtype-"
 )
 
 var (

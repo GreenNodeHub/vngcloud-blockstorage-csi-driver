@@ -1,0 +1,265 @@
+package driver
+
+import (
+	lctx "context"
+	lsync "sync"
+	ltesting "testing"
+	ltime "time"
+
+	lcsi "github.com/container-storage-interface/spec/lib/go/csi"
+	lsdkEntity "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/entity"
+	lsdkVolumeV2 "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/services/volume/v2"
+	lcodes "google.golang.org/grpc/codes"
+	lstt "google.golang.org/grpc/status"
+
+	lscloud "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud"
+	lsentity "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud/entity"
+	lserr "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud/errors"
+	lsinternal "github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/driver/internal"
+)
+
+// A VolumeAttributesClass reaches the driver as mutable_parameters, on
+// CreateVolume (csi-provisioner) and on ControllerModifyVolume (csi-resizer).
+// The tests below pin three things: which keys a VAC may carry, that a type
+// NAME is turned into the ID of that type in the volume's own zone, and that
+// a bad VAC is an InvalidArgument - the one code csi-resizer treats as
+// infeasible instead of retrying forever.
+
+const (
+	vacTestVolumeID   = "vol-11111111-0000-0000-0000-000000000000"
+	vacTestZone       = "zone-b"
+	vacTestTypeName   = "nvme-iops5000"
+	vacTestTypeID     = "vtype-22222222-0000-0000-0000-000000000000"
+	vacTestSCName     = "ssd-iops3000"
+	vacTestSCTypeID   = "vtype-33333333-0000-0000-0000-000000000000"
+	vacTestUnknownKey = "iops"
+)
+
+func assertInvalidArgument(pt *ltesting.T, perr error) {
+	pt.Helper()
+
+	if perr == nil {
+		pt.Fatal("err = nil, want InvalidArgument")
+	}
+	if got := lstt.Code(perr); got != lcodes.InvalidArgument {
+		pt.Fatalf("code = %v (%v), want InvalidArgument", got, perr)
+	}
+}
+
+func TestParseVACMutableParameters(t *ltesting.T) {
+	tcs := []struct {
+		name    string
+		params  map[string]string
+		want    string
+		wantErr bool
+	}{
+		{"no parameters", nil, "", false},
+		{"type key, the same key a StorageClass uses", map[string]string{VolumeTypeKey: vacTestTypeName}, vacTestTypeName, false},
+		{"volume-type key, the legacy annotation key", map[string]string{AnnotationModificationKeyVolumeType: vacTestTypeName}, vacTestTypeName, false},
+		{"both keys agreeing", map[string]string{VolumeTypeKey: vacTestTypeName, AnnotationModificationKeyVolumeType: vacTestTypeName}, vacTestTypeName, false},
+		{"both keys disagreeing", map[string]string{VolumeTypeKey: vacTestTypeName, AnnotationModificationKeyVolumeType: vacTestSCName}, "", true},
+		{"unknown key", map[string]string{vacTestUnknownKey: "5000"}, "", true},
+		{"empty value", map[string]string{VolumeTypeKey: ""}, "", true},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *ltesting.T) {
+			got, err := parseVACMutableParameters(tc.params)
+			if tc.wantErr {
+				assertInvalidArgument(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if got.VolumeType != tc.want {
+				t.Fatalf("VolumeType = %q, want %q", got.VolumeType, tc.want)
+			}
+		})
+	}
+}
+
+// modifyCloud records what ControllerModifyVolume asked of the cloud. The
+// embedded nil Cloud panics on any call the test did not expect.
+type modifyCloud struct {
+	lscloud.Cloud
+
+	mu           lsync.Mutex
+	gotVolumeGet int
+	gotZone      string
+	gotType      string
+	lookupResult string
+}
+
+func (s *modifyCloud) GetVolume(_ string) (*lsentity.Volume, lserr.IError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.gotVolumeGet++
+	return lsentity.NewVolume(&lsdkEntity.Volume{Id: vacTestVolumeID, ZoneId: vacTestZone, VolumeTypeID: vacTestSCTypeID}), nil
+}
+
+func (s *modifyCloud) GetVolumeTypeIdByName(pzoneID, _ string) (string, lserr.IError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.gotZone = pzoneID
+	return s.lookupResult, nil
+}
+
+func (s *modifyCloud) ResizeOrModifyDisk(_ lctx.Context, _ string, _ int64, poptions *lscloud.ModifyDiskOptions) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.gotType = poptions.VolumeType
+	return 0, nil
+}
+
+func newModifyTestService(pcloud lscloud.Cloud) *controllerService {
+	return &controllerService{
+		cloud:               pcloud,
+		inFlight:            lsinternal.NewInFlight(),
+		modifyVolumeManager: newModifyVolumeManager(),
+		driverOptions:       &DriverOptions{modifyVolumeRequestHandlerTimeout: ltime.Millisecond},
+	}
+}
+
+func modifyRequest(pparams map[string]string) *lcsi.ControllerModifyVolumeRequest {
+	return &lcsi.ControllerModifyVolumeRequest{VolumeId: vacTestVolumeID, MutableParameters: pparams}
+}
+
+// The resize API only takes a type ID, and a name only means something
+// inside one zone - the volume's, which a multi-zone cluster cannot assume
+// is the controller's.
+func TestControllerModifyVolumeResolvesTypeNameInTheVolumeZone(t *ltesting.T) {
+	pcloud := &modifyCloud{lookupResult: vacTestTypeID}
+	svc := newModifyTestService(pcloud)
+
+	if _, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeName})); err != nil {
+		t.Fatalf("ControllerModifyVolume() = %v, want nil", err)
+	}
+
+	if pcloud.gotZone != vacTestZone {
+		t.Fatalf("type looked up in zone %q, want the volume's zone %q", pcloud.gotZone, vacTestZone)
+	}
+	if pcloud.gotType != vacTestTypeID {
+		t.Fatalf("resize got type %q, want the resolved ID %q", pcloud.gotType, vacTestTypeID)
+	}
+}
+
+// An ID needs no lookup, so it must not cost a GetVolume against the
+// project's shared API quota.
+func TestControllerModifyVolumePassesTypeIDThrough(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+
+	if _, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{AnnotationModificationKeyVolumeType: vacTestTypeID})); err != nil {
+		t.Fatalf("ControllerModifyVolume() = %v, want nil", err)
+	}
+
+	if pcloud.gotVolumeGet != 0 {
+		t.Fatalf("GetVolume called %d times for a type ID, want 0", pcloud.gotVolumeGet)
+	}
+	if pcloud.gotType != vacTestTypeID {
+		t.Fatalf("resize got type %q, want %q", pcloud.gotType, vacTestTypeID)
+	}
+}
+
+// The lookup answers with the name itself when the zone has no such type.
+// Sending that name on would fail at the IaaS on every retry.
+func TestControllerModifyVolumeRejectsUnknownTypeName(t *ltesting.T) {
+	pcloud := &modifyCloud{lookupResult: vacTestTypeName}
+	svc := newModifyTestService(pcloud)
+
+	_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeName}))
+	assertInvalidArgument(t, err)
+
+	if pcloud.gotType != "" {
+		t.Fatalf("resize was called with %q, want no call", pcloud.gotType)
+	}
+}
+
+func TestControllerModifyVolumeRejectsUnknownKey(t *ltesting.T) {
+	svc := newModifyTestService(struct{ lscloud.Cloud }{})
+
+	_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{vacTestUnknownKey: "5000"}))
+	assertInvalidArgument(t, err)
+}
+
+// vacCreateCloud resolves the StorageClass type and the VAC type to different
+// IDs with different minimum sizes, so a test can tell which one CreateVolume
+// used for the size check and for the create itself.
+type vacCreateCloud struct {
+	createHappyCloud
+
+	gotCreateType string
+}
+
+func (vacCreateCloud) GetVolumeTypeIdByName(_, pname string) (string, lserr.IError) {
+	switch pname {
+	case vacTestTypeName:
+		return vacTestTypeID, nil
+	case vacTestSCName:
+		return vacTestSCTypeID, nil
+	}
+
+	return pname, nil
+}
+
+func (vacCreateCloud) GetVolumeTypeById(pid string) (*lsentity.VolumeType, lserr.IError) {
+	minSize := 20
+	if pid == vacTestTypeID {
+		minSize = 40
+	}
+
+	return &lsentity.VolumeType{VolumeType: &lsdkEntity.VolumeType{Id: pid, MinSize: minSize}}, nil
+}
+
+func (s *vacCreateCloud) EitherCreateResizeVolume(preq lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
+	s.gotCreateType = preq.GetVolumeType()
+	return lsentity.NewVolume(&lsdkEntity.Volume{Id: vacTestVolumeID, Size: uint64(preq.GetSize())}), nil
+}
+
+func vacCreateRequest(prequiredBytes int64, pmutable map[string]string) *lcsi.CreateVolumeRequest {
+	req := createRequest(prequiredBytes)
+	req.Parameters[VolumeTypeKey] = vacTestSCName
+	req.MutableParameters = pmutable
+
+	return req
+}
+
+func TestCreateVolumeUsesTheVACTypeID(t *ltesting.T) {
+	pcloud := &vacCreateCloud{}
+	svc, _ := newCreateTestService(pcloud)
+
+	if _, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{VolumeTypeKey: vacTestTypeName})); err != nil {
+		t.Fatalf("CreateVolume() = %v, want nil", err)
+	}
+
+	if pcloud.gotCreateType != vacTestTypeID {
+		t.Fatalf("created with type %q, want the VAC type's ID %q", pcloud.gotCreateType, vacTestTypeID)
+	}
+}
+
+// 30 GiB fits the StorageClass type (min 20) but not the VAC type (min 40):
+// checking the StorageClass type would let IaaS reject the create instead.
+func TestCreateVolumeChecksMinSizeOfTheVACType(t *ltesting.T) {
+	pcloud := &vacCreateCloud{}
+	svc, _ := newCreateTestService(pcloud)
+
+	if _, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(30*createTestGiB, map[string]string{VolumeTypeKey: vacTestTypeName})); err == nil {
+		t.Fatal("CreateVolume() = nil error, want the VAC type's minimum size to reject 30 GiB")
+	}
+
+	if pcloud.gotCreateType != "" {
+		t.Fatalf("created with type %q, want no create", pcloud.gotCreateType)
+	}
+}
+
+// A bad VAC is refused before any IaaS call: the cloud here panics on use.
+func TestCreateVolumeRejectsInvalidVAC(t *ltesting.T) {
+	svc, _ := newCreateTestService(struct{ lscloud.Cloud }{})
+
+	_, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{vacTestUnknownKey: "5000"}))
+	assertInvalidArgument(t, err)
+}

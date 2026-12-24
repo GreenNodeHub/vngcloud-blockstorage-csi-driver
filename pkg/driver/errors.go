@@ -44,6 +44,12 @@ var (
 	ErrCanNotUseSpecifiedFstype = func(pkey, pfsType string) error {
 		return lstt.Errorf(lcodes.InvalidArgument, "Cannot use %s with fstype %s", pkey, pfsType)
 	}
+
+	// ErrInvalidVACParameter is an InvalidArgument on purpose: csi-resizer
+	// marks a modify that fails with it as infeasible instead of retrying.
+	ErrInvalidVACParameter = func(preason string) error {
+		return lstt.Errorf(lcodes.InvalidArgument, "Invalid VolumeAttributesClass parameters: %s", preason)
+	}
 )
 
 var (
