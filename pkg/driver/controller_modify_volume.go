@@ -104,7 +104,11 @@ func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volu
 			return status.Errorf(codes.Internal, "Could not modify volume %q: %v", volume, response.err)
 		}
 	case <-ctx.Done():
-		return status.Errorf(codes.Internal, "Could not modify volume %q: context cancelled", volume)
+		// The batch goes on in its own goroutine and may still change the
+		// disk. A non-final code makes csi-resizer treat the change as
+		// uncertain and call the driver again, instead of rolling the PVC
+		// back to its old class without a call while the disk moves on.
+		return status.Errorf(codes.DeadlineExceeded, "Could not modify volume %q: the request ended while the change may still be in progress", volume)
 	}
 
 	return nil

@@ -291,6 +291,23 @@ func TestExecuteModifyVolumeSkipsASupersededBatch(t *ltesting.T) {
 	}
 }
 
+// The RPC ends while the batch may still change the disk: the code must be
+// non-final, so csi-resizer marks the change uncertain and calls again
+// instead of rolling the PVC back without a call.
+func TestControllerModifyVolumeEndedRequestIsNotFinal(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+	svc.driverOptions.modifyVolumeRequestHandlerTimeout = ltime.Second
+
+	ctx, cancel := lctx.WithTimeout(lctx.Background(), 20*ltime.Millisecond)
+	defer cancel()
+
+	_, err := svc.ControllerModifyVolume(ctx, modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
+	if got := lstt.Code(err); got != lcodes.DeadlineExceeded {
+		t.Fatalf("code = %v (%v), want DeadlineExceeded", got, err)
+	}
+}
+
 func (s *modifyCloud) ExpandVolume(_ lctx.Context, _, pvolumeTypeID string, pnewSizeGiB uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
