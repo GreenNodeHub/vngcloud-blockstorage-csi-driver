@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -14,13 +15,37 @@ import (
 	"github.com/vngcloud/vngcloud-blockstorage-csi-driver/pkg/cloud"
 )
 
+// errModifySuperseded: a newer batch of modify requests for the volume was
+// formed while this one waited for the resize lock. The newer one carries the
+// type wanted now; applying the older one after it would leave the disk on a
+// type the PVC no longer asks for. csi-resizer retries with the PVC's current
+// class.
+var errModifySuperseded = errors.New("a newer modify request for the volume superseded this one")
+
 type modifyVolumeManager struct {
 	requestHandlerMap sync.Map
 	// resizeLocks holds one chan struct{} (capacity 1) per volume: a resize
-	// (ControllerExpandVolume) and a type change (an executed
-	// ControllerModifyVolume) of the same volume never run at once, so an
+	// (ControllerExpandVolume), a type change (an executed
+	// ControllerModifyVolume) and a sidecar type change
+	// (ModifyVolumeProperties) of the same volume never run at once, so an
 	// expand reads the volume type only after a type change has settled.
 	resizeLocks sync.Map
+	// generations holds one *atomic.Uint64 per volume: the number of the
+	// newest batch of modify requests. Waiters on the lock are not served in
+	// order, so a batch checks it still is the newest once it has the lock.
+	generations sync.Map
+}
+
+// nextGeneration numbers a new batch of modify requests for the volume.
+func (m *modifyVolumeManager) nextGeneration(volumeID string) uint64 {
+	v, _ := m.generations.LoadOrStore(volumeID, new(atomic.Uint64))
+	return v.(*atomic.Uint64).Add(1)
+}
+
+// isLatestGeneration reports whether no batch newer than gen was formed.
+func (m *modifyVolumeManager) isLatestGeneration(volumeID string, gen uint64) bool {
+	v, ok := m.generations.Load(volumeID)
+	return ok && v.(*atomic.Uint64).Load() == gen
 }
 
 // lockVolume waits for the resize lock of a volume, or for ctx. The returned
@@ -162,7 +187,8 @@ func (s *controllerService) processModifyVolumeRequests(h *modifyVolumeRequestHa
 				}
 			}
 			close(h.done)
-			actualSizeGiB, err := s.executeModifyVolumeRequest(h.volumeID, h.mergedRequest)
+			gen := s.modifyVolumeManager.nextGeneration(h.volumeID)
+			actualSizeGiB, err := s.executeModifyVolumeRequest(h.volumeID, h.mergedRequest, gen)
 			for _, c := range responseChans {
 				select {
 				case c <- modifyVolumeResponse{volumeSize: actualSizeGiB, err: err}:
@@ -197,7 +223,7 @@ func (h *modifyVolumeRequestHandler) mergeModifyVolumeRequest(r *modifyVolumeReq
 	}
 }
 
-func (s *controllerService) executeModifyVolumeRequest(volumeID string, req *modifyVolumeRequest) (int64, error) {
+func (s *controllerService) executeModifyVolumeRequest(volumeID string, req *modifyVolumeRequest, gen uint64) (int64, error) {
 	// This context used to be created and thrown away (`_, cancel := ...`), so
 	// DefaultTimeoutModifyChannel had no effect at all. It is now passed down.
 	// The caller's ctx is deliberately not used, because one request here may
@@ -212,6 +238,11 @@ func (s *controllerService) executeModifyVolumeRequest(volumeID string, req *mod
 		return 0, err
 	}
 	defer unlock()
+
+	if !s.modifyVolumeManager.isLatestGeneration(volumeID, gen) {
+		klog.InfoS("Skipping a modify request superseded by a newer one", "volumeID", volumeID, "volumeType", req.modifyDiskOptions.VolumeType)
+		return 0, errModifySuperseded
+	}
 
 	actualSizeGiB, err := s.cloud.ResizeOrModifyDisk(ctx, volumeID, req.newSize, &req.modifyDiskOptions)
 	if err != nil {

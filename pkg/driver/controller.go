@@ -1168,6 +1168,15 @@ func (s *controllerService) ModifyVolumeProperties(pctx lctx.Context, preq *lvmr
 	}
 	defer s.inFlight.Delete(volumeID)
 
+	// The same lock as ControllerExpandVolume and the VAC type change: the
+	// volume is read only once no other resize of it is running.
+	unlock, lockErr := s.modifyVolumeManager.lockVolume(pctx, volumeID)
+	if lockErr != nil {
+		llog.ErrorS(lockErr, "[ERROR] - ModifyVolumeProperties: Another resize of the volume is still running", "volumeID", volumeID)
+		return nil, ErrOperationAlreadyExists(volumeID)
+	}
+	defer unlock()
+
 	volume, errSdk := s.cloud.GetVolume(volumeID)
 	if errSdk != nil {
 		llog.ErrorS(errSdk.GetError(), "[ERROR] - ModifyVolumeProperties: Failed to get volume", "volumeID", volumeID)

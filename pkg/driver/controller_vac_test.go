@@ -2,12 +2,14 @@ package driver
 
 import (
 	lctx "context"
+	lerrors "errors"
 	lfmt "fmt"
 	lsync "sync"
 	ltesting "testing"
 	ltime "time"
 
 	lcsi "github.com/container-storage-interface/spec/lib/go/csi"
+	lvmrpc "github.com/vngcloud/vngcloud-csi-volume-modifier/pkg/rpc"
 	lsdkEntity "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/entity"
 	lsdkVolumeV2 "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/services/volume/v2"
 	lcodes "google.golang.org/grpc/codes"
@@ -221,6 +223,72 @@ func TestControllerModifyVolumeUnknownTypeIDIsInvalidArgument(t *ltesting.T) {
 
 	_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
 	assertInvalidArgument(t, err)
+}
+
+func (s *modifyCloud) ModifyVolumeType(_ lctx.Context, _, pvolumeType string, _ int) lserr.IError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.resizeCalls++
+	s.gotType = pvolumeType
+	return nil
+}
+
+// A sidecar type change takes the same resize lock as an expand and a VAC
+// type change: it reads the volume only once they have settled.
+func TestModifyVolumePropertiesWaitsForTheResizeLock(t *ltesting.T) {
+	pcloud := &modifyCloud{lookupResult: vacTestTypeID}
+	svc := newModifyTestService(pcloud)
+
+	unlock, err := svc.modifyVolumeManager.lockVolume(lctx.Background(), vacTestVolumeID)
+	if err != nil {
+		t.Fatalf("lockVolume() = %v", err)
+	}
+
+	req := &lvmrpc.ModifyVolumePropertiesRequest{Name: vacTestVolumeID, Parameters: map[string]string{AnnotationModificationKeyVolumeType: vacTestTypeName}}
+	errs := make(chan error, 1)
+	go func() {
+		_, err := svc.ModifyVolumeProperties(lctx.Background(), req)
+		errs <- err
+	}()
+
+	ltime.Sleep(50 * ltime.Millisecond)
+	if n := pcloud.calls(); n != 0 {
+		t.Fatalf("the sidecar path reached the cloud %d time(s) while the lock was held, want 0", n)
+	}
+
+	unlock()
+	if err := <-errs; err != nil {
+		t.Fatalf("ModifyVolumeProperties() = %v, want nil", err)
+	}
+	if n := pcloud.calls(); n != 1 {
+		t.Fatalf("the sidecar path reached the cloud %d time(s) after the lock was released, want 1", n)
+	}
+}
+
+// Batches waiting for the lock are not served in order. A batch that gets it
+// after a newer one was formed must not apply its older type over the newer.
+func TestExecuteModifyVolumeSkipsASupersededBatch(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+
+	older := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	newer := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+
+	_, err := svc.executeModifyVolumeRequest(vacTestVolumeID, &modifyVolumeRequest{modifyDiskOptions: lscloud.ModifyDiskOptions{VolumeType: vacTestSCTypeID}}, older)
+	if !lerrors.Is(err, errModifySuperseded) {
+		t.Fatalf("older batch: err = %v, want errModifySuperseded", err)
+	}
+	if n := pcloud.calls(); n != 0 {
+		t.Fatalf("older batch reached the cloud %d time(s), want 0", n)
+	}
+
+	if _, err := svc.executeModifyVolumeRequest(vacTestVolumeID, &modifyVolumeRequest{modifyDiskOptions: lscloud.ModifyDiskOptions{VolumeType: vacTestTypeID}}, newer); err != nil {
+		t.Fatalf("newer batch: err = %v, want nil", err)
+	}
+	if pcloud.calls() != 1 || pcloud.gotType != vacTestTypeID {
+		t.Fatalf("cloud got %d call(s) with type %q, want 1 with %q", pcloud.calls(), pcloud.gotType, vacTestTypeID)
+	}
 }
 
 func (s *modifyCloud) ExpandVolume(_ lctx.Context, _, pvolumeTypeID string, pnewSizeGiB uint64) error {
