@@ -457,6 +457,9 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 	newSizeGiB := uint64(lsutil.RoundUpGiB(newSizeBytes))
 	volume, sdkErr := s.GetVolume(volumeID)
 	if sdkErr != nil {
+		if sdkErr.IsError(lsdkErrs.EcVServerVolumeNotFound) {
+			return 0, lfmt.Errorf("%w: %w", ErrVolumeNotFound, iaasError{sdkErr})
+		}
 		return 0, iaasError{sdkErr}
 	}
 

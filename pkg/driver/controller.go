@@ -1052,6 +1052,9 @@ func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi
 	volume, err := s.cloud.GetVolume(volumeID)
 	if err != nil {
 		llog.ErrorS(err.GetError(), "ControllerExpandVolume: failed to get volume", "volumeID", volumeID)
+		if err.IsError(lsdkErrs.EcVServerVolumeNotFound) {
+			return nil, ErrVolumeNotFound(volumeID)
+		}
 		return nil, ErrFailedToGetVolume(volumeID)
 	}
 
@@ -1134,6 +1137,9 @@ func (s *controllerService) resolveVACVolumeType(pvolumeID string, poptions *lsc
 	volume, ierr := s.cloud.GetVolume(pvolumeID)
 	if ierr != nil {
 		llog.ErrorS(ierr.GetError(), "resolveVACVolumeType: failed to get volume", "volumeID", pvolumeID)
+		if ierr.IsError(lsdkErrs.EcVServerVolumeNotFound) {
+			return ErrVolumeNotFound(pvolumeID)
+		}
 		return ErrFailedToGetVolume(pvolumeID)
 	}
 

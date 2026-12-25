@@ -34,8 +34,10 @@ type fakeVServer struct {
 	resizeStatus int
 	// missingType is a volume type ID the GET answers as not found.
 	missingType string
-	resizes     []string // path + " " + body
-	migrates    []string
+	// volumeMissing makes the GET of the volume answer not found.
+	volumeMissing bool
+	resizes       []string // path + " " + body
+	migrates      []string
 }
 
 func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
@@ -59,6 +61,11 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 	case r.Method == lhttp.MethodGet && lstr.HasSuffix(r.URL.Path, "/volumes"):
 		_, _ = lfmt.Fprintf(w, `{"page":1,"pageSize":10,"totalPage":1,"totalItem":1,"listData":[%s]}`, s.volumeJSON())
 	case r.Method == lhttp.MethodGet && lstr.HasSuffix(r.URL.Path, "/volumes/"+testVolumeId):
+		if s.volumeMissing {
+			w.WriteHeader(lhttp.StatusNotFound)
+			_, _ = lfmt.Fprintf(w, `{"message":"Cannot get volume with id %s"}`, testVolumeId)
+			return
+		}
 		_, _ = lfmt.Fprintf(w, `{"data":%s}`, s.volumeJSON())
 	case r.Method == lhttp.MethodGet && lstr.Contains(r.URL.Path, "/volume_types/"):
 		id := r.URL.Path[lstr.LastIndex(r.URL.Path, "/")+1:]
@@ -272,5 +279,25 @@ func TestResizeOrModifyDiskKeepsAMissingCurrentTypeRetryable(t *ltesting.T) {
 	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeTarget})
 	if err == nil || lerrors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("ResizeOrModifyDisk() = %v, want a retryable error", err)
+	}
+}
+
+// A volume vServer no longer has is reported as such: ErrVolumeNotFound,
+// which the modify path turns into NotFound, as aws-ebs-csi-driver does. The
+// IaaS error stays reachable for classification.
+func TestResizeOrModifyDiskReportsAMissingVolume(t *ltesting.T) {
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	fake.volumeMissing = true
+	c := newFakeVServerCloud(t, fake)
+
+	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeTarget})
+	if !lerrors.Is(err, ErrVolumeNotFound) {
+		t.Fatalf("ResizeOrModifyDisk() = %v, want ErrVolumeNotFound", err)
+	}
+	if _, ok := asIaaSError(err); !ok {
+		t.Fatalf("ResizeOrModifyDisk() = %v, want the IaaS error kept", err)
+	}
+	if resizes := fake.gotResizes(); len(resizes) != 0 {
+		t.Fatalf("resizes = %q, want none", resizes)
 	}
 }

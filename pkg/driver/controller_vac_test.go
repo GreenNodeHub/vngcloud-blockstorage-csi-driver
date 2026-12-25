@@ -11,6 +11,7 @@ import (
 	lcsi "github.com/container-storage-interface/spec/lib/go/csi"
 	lvmrpc "github.com/vngcloud/vngcloud-csi-volume-modifier/pkg/rpc"
 	lsdkEntity "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/entity"
+	lsdkErrs "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/sdk_error"
 	lsdkVolumeV2 "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/services/volume/v2"
 	lcodes "google.golang.org/grpc/codes"
 	lstt "google.golang.org/grpc/status"
@@ -72,6 +73,7 @@ func TestParseVACMutableParameters(t *ltesting.T) {
 		{"unknown key", map[string]string{vacTestUnknownKey: "5000"}, "", true},
 		{"empty value", map[string]string{VolumeTypeKey: ""}, "", true},
 		{"metadata csi-resizer adds with --extra-modify-metadata", map[string]string{VolumeTypeKey: vacTestTypeName, "csi.storage.k8s.io/pvc/name": "data", "csi.storage.k8s.io/pvc/namespace": "default", "csi.storage.k8s.io/pv/name": "pvc-1"}, vacTestTypeName, false},
+		{"other key under the metadata prefix", map[string]string{VolumeTypeKey: vacTestTypeName, "csi.storage.k8s.io/fstype": "ext4"}, "", true},
 	}
 
 	for _, tc := range tcs {
@@ -104,6 +106,8 @@ type modifyCloud struct {
 	resizeCalls  int
 	lookupResult string
 	resizeErr    error
+	// volumeMissing makes GetVolume answer that vServer has no such volume.
+	volumeMissing bool
 	// resizeTimeLeft is how long the ctx of the last resize had to run.
 	resizeTimeLeft ltime.Duration
 }
@@ -113,6 +117,10 @@ func (s *modifyCloud) GetVolume(_ string) (*lsentity.Volume, lserr.IError) {
 	defer s.mu.Unlock()
 
 	s.gotVolumeGet++
+	if s.volumeMissing {
+		// What getVolumeById returns for the SDK's not-found answer.
+		return nil, lserr.NewError(new(lsdkErrs.SdkError).WithErrorCode(lsdkErrs.EcVServerVolumeNotFound))
+	}
 	return lsentity.NewVolume(&lsdkEntity.Volume{Id: vacTestVolumeID, ZoneId: vacTestZone, VolumeTypeID: vacTestSCTypeID}), nil
 }
 
@@ -279,8 +287,10 @@ func TestExecuteModifyVolumeSkipsASupersededBatch(t *ltesting.T) {
 	pcloud := &modifyCloud{}
 	svc := newModifyTestService(pcloud)
 
-	older := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
-	newer := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	older, endOlder := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	defer endOlder()
+	newer, endNewer := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	defer endNewer()
 
 	_, err := svc.executeModifyVolumeRequest(vacTestVolumeID, &modifyVolumeRequest{modifyDiskOptions: lscloud.ModifyDiskOptions{VolumeType: vacTestSCTypeID}}, older)
 	if !lerrors.Is(err, errModifySuperseded) {
@@ -327,7 +337,8 @@ func TestExecuteModifyVolumeGetsTheFullTimeAfterTheLock(t *ltesting.T) {
 		t.Fatalf("lockVolume() = %v", err)
 	}
 
-	gen := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	gen, endBatch := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	defer endBatch()
 	errs := make(chan error, 1)
 	go func() {
 		_, err := svc.executeModifyVolumeRequest(vacTestVolumeID, &modifyVolumeRequest{modifyDiskOptions: lscloud.ModifyDiskOptions{VolumeType: vacTestTypeID}}, gen)
@@ -606,5 +617,107 @@ func TestCreateVolumeKeepsTheVolumeTypeAnnotationWithoutVAC(t *ltesting.T) {
 
 	if pcloud.gotCreateType != vacTestAnnotType {
 		t.Fatalf("created with type %q, want the annotation's %q", pcloud.gotCreateType, vacTestAnnotType)
+	}
+}
+
+// A volume vServer no longer has: NotFound, as aws-ebs-csi-driver answers,
+// instead of Internal, so the PVC event says what is wrong. csi-resizer
+// treats both as final and retries with backoff.
+func TestControllerModifyVolumeMissingVolumeIsNotFound(t *ltesting.T) {
+	tcs := []struct {
+		name   string
+		pcloud *modifyCloud
+		params map[string]string
+	}{
+		// A type name is resolved in the volume's zone: one GetVolume first.
+		{"type name", &modifyCloud{volumeMissing: true}, map[string]string{VolumeTypeKey: vacTestTypeName}},
+		// A type ID goes straight to the cloud, which reads the volume.
+		{"type ID", &modifyCloud{resizeErr: lfmt.Errorf("%w: gone", lscloud.ErrVolumeNotFound)}, map[string]string{VolumeTypeKey: vacTestTypeID}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *ltesting.T) {
+			svc := newModifyTestService(tc.pcloud)
+
+			_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(tc.params))
+			if got := lstt.Code(err); got != lcodes.NotFound {
+				t.Fatalf("code = %v (%v), want NotFound", got, err)
+			}
+		})
+	}
+}
+
+func TestControllerExpandVolumeMissingVolumeIsNotFound(t *ltesting.T) {
+	svc := newModifyTestService(&modifyCloud{volumeMissing: true})
+
+	_, err := svc.ControllerExpandVolume(lctx.Background(), expandRequest())
+	if got := lstt.Code(err); got != lcodes.NotFound {
+		t.Fatalf("code = %v (%v), want NotFound", got, err)
+	}
+}
+
+func (m *modifyVolumeManager) entries() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.volumes)
+}
+
+// The lock and batch number of a volume go away with their last user: the
+// controller does not keep one entry for every volume it ever resized.
+func TestModifyVolumeManagerDropsAnEntryWithItsLastUser(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+	m := svc.modifyVolumeManager
+
+	if _, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID})); err != nil {
+		t.Fatalf("ControllerModifyVolume() = %v, want nil", err)
+	}
+	if _, err := svc.ControllerExpandVolume(lctx.Background(), expandRequest()); err != nil {
+		t.Fatalf("ControllerExpandVolume() = %v, want nil", err)
+	}
+	if n := m.entries(); n != 0 {
+		t.Fatalf("%d entries left after modify and expand, want 0", n)
+	}
+
+	// A wait for the lock that gives up drops its hold too.
+	unlock, err := m.lockVolume(lctx.Background(), vacTestVolumeID)
+	if err != nil {
+		t.Fatalf("lockVolume() = %v", err)
+	}
+	ctx, cancel := lctx.WithTimeout(lctx.Background(), 20*ltime.Millisecond)
+	defer cancel()
+	if _, err := m.lockVolume(ctx, vacTestVolumeID); err == nil {
+		t.Fatal("lockVolume() = nil while the lock is held, want an error")
+	}
+	unlock()
+	if n := m.entries(); n != 0 {
+		t.Fatalf("%d entries left after a given-up wait, want 0", n)
+	}
+}
+
+// While a batch holds its number the entry stays, even with no one on the
+// lock: a newer batch must still compare against it, not against a fresh
+// entry that restarts the numbering.
+func TestModifyVolumeManagerKeepsTheNumberingWhileABatchIsOpen(t *ltesting.T) {
+	m := newModifyVolumeManager()
+
+	older, endOlder := m.nextGeneration(vacTestVolumeID)
+	unlock, err := m.lockVolume(lctx.Background(), vacTestVolumeID)
+	if err != nil {
+		t.Fatalf("lockVolume() = %v", err)
+	}
+	unlock()
+
+	newer, endNewer := m.nextGeneration(vacTestVolumeID)
+	if newer == older || m.isLatestGeneration(vacTestVolumeID, older) {
+		t.Fatalf("older %d, newer %d: the older batch still counts as the newest", older, newer)
+	}
+	endOlder()
+	if !m.isLatestGeneration(vacTestVolumeID, newer) {
+		t.Fatal("the newer batch stopped being the newest when the older ended")
+	}
+	endNewer()
+	if n := m.entries(); n != 0 {
+		t.Fatalf("%d entries left after both batches ended, want 0", n)
 	}
 }

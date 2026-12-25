@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -24,40 +23,92 @@ var errModifySuperseded = errors.New("a newer modify request for the volume supe
 
 type modifyVolumeManager struct {
 	requestHandlerMap sync.Map
-	// resizeLocks holds one chan struct{} (capacity 1) per volume: a resize
-	// (ControllerExpandVolume), a type change (an executed
-	// ControllerModifyVolume) and a sidecar type change
-	// (ModifyVolumeProperties) of the same volume never run at once, so an
-	// expand reads the volume type only after a type change has settled.
-	resizeLocks sync.Map
-	// generations holds one *atomic.Uint64 per volume: the number of the
-	// newest batch of modify requests. Waiters on the lock are not served in
-	// order, so a batch checks it still is the newest once it has the lock.
-	generations sync.Map
+
+	// mu guards volumes and every volumeLock's latest and refs.
+	mu sync.Mutex
+	// volumes holds the resize lock and batch number of each volume someone
+	// is using: an entry goes away with its last user, so the map does not
+	// grow with every volume the controller ever resized.
+	volumes map[string]*volumeLock
 }
 
-// nextGeneration numbers a new batch of modify requests for the volume.
-func (m *modifyVolumeManager) nextGeneration(volumeID string) uint64 {
-	v, _ := m.generations.LoadOrStore(volumeID, new(atomic.Uint64))
-	return v.(*atomic.Uint64).Add(1)
+// volumeLock: a resize (ControllerExpandVolume), a type change (an executed
+// ControllerModifyVolume) and a sidecar type change (ModifyVolumeProperties)
+// of the same volume never run at once, so an expand reads the volume type
+// only after a type change has settled.
+type volumeLock struct {
+	// sem is the lock itself (capacity 1).
+	sem chan struct{}
+	// latest is the number of the newest batch of modify requests. Waiters
+	// on sem are not served in order, so a batch checks it still is the
+	// newest once it has the lock.
+	latest uint64
+	// refs counts the lock holders and waiters and the batches that hold a
+	// number: while one is left, the entry and its numbering stay.
+	refs int
+}
+
+// hold returns the volume's entry, made if needed, counting one more user.
+// Call with mu held.
+func (m *modifyVolumeManager) hold(volumeID string) *volumeLock {
+	if m.volumes == nil {
+		m.volumes = make(map[string]*volumeLock)
+	}
+	v, ok := m.volumes[volumeID]
+	if !ok {
+		v = &volumeLock{sem: make(chan struct{}, 1)}
+		m.volumes[volumeID] = v
+	}
+	v.refs++
+	return v
+}
+
+// release drops one user of the volume's entry and the entry with the last.
+func (m *modifyVolumeManager) release(volumeID string, v *volumeLock) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	v.refs--
+	if v.refs == 0 {
+		delete(m.volumes, volumeID)
+	}
+}
+
+// nextGeneration numbers a new batch of modify requests for the volume. The
+// returned func ends the batch; until then its number stays comparable.
+func (m *modifyVolumeManager) nextGeneration(volumeID string) (uint64, func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	v := m.hold(volumeID)
+	v.latest++
+	return v.latest, func() { m.release(volumeID, v) }
 }
 
 // isLatestGeneration reports whether no batch newer than gen was formed.
 func (m *modifyVolumeManager) isLatestGeneration(volumeID string, gen uint64) bool {
-	v, ok := m.generations.Load(volumeID)
-	return ok && v.(*atomic.Uint64).Load() == gen
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	v, ok := m.volumes[volumeID]
+	return ok && v.latest == gen
 }
 
 // lockVolume waits for the resize lock of a volume, or for ctx. The returned
 // func releases it.
 func (m *modifyVolumeManager) lockVolume(ctx context.Context, volumeID string) (func(), error) {
-	v, _ := m.resizeLocks.LoadOrStore(volumeID, make(chan struct{}, 1))
-	lock := v.(chan struct{})
+	m.mu.Lock()
+	v := m.hold(volumeID)
+	m.mu.Unlock()
 
 	select {
-	case lock <- struct{}{}:
-		return func() { <-lock }, nil
+	case v.sem <- struct{}{}:
+		return func() {
+			<-v.sem
+			m.release(volumeID, v)
+		}, nil
 	case <-ctx.Done():
+		m.release(volumeID, v)
 		return nil, ctx.Err()
 	}
 }
@@ -65,6 +116,7 @@ func (m *modifyVolumeManager) lockVolume(ctx context.Context, volumeID string) (
 func newModifyVolumeManager() *modifyVolumeManager {
 	return &modifyVolumeManager{
 		requestHandlerMap: sync.Map{},
+		volumes:           make(map[string]*volumeLock),
 	}
 }
 
@@ -95,6 +147,9 @@ func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volu
 		if response.err != nil {
 			if errors.Is(response.err, cloud.ErrInvalidArgument) {
 				return status.Errorf(codes.InvalidArgument, "Could not modify volume %q: %v", volume, response.err)
+			}
+			if errors.Is(response.err, cloud.ErrVolumeNotFound) {
+				return status.Errorf(codes.NotFound, "Could not modify volume %q: %v", volume, response.err)
 			}
 			// Not InvalidArgument: csi-resizer keeps retrying, and the retry
 			// after the pod stops (volume detached) does the migration.
@@ -192,8 +247,9 @@ func (s *controllerService) processModifyVolumeRequests(h *modifyVolumeRequestHa
 				}
 			}
 			close(h.done)
-			gen := s.modifyVolumeManager.nextGeneration(h.volumeID)
+			gen, endBatch := s.modifyVolumeManager.nextGeneration(h.volumeID)
 			actualSizeGiB, err := s.executeModifyVolumeRequest(h.volumeID, h.mergedRequest, gen)
+			endBatch()
 			for _, c := range responseChans {
 				select {
 				case c <- modifyVolumeResponse{volumeSize: actualSizeGiB, err: err}:

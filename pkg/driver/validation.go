@@ -124,17 +124,17 @@ func parseModifyVolumeParameters(params map[string]string) (*cloud.ModifyDiskOpt
 // Unlike parseModifyVolumeParameters, which serves the volume-modifier
 // sidecar and ignores what it does not know, this refuses an unknown key, an
 // empty value and two keys that disagree: a VAC that is silently half-applied
-// leaves the PVC reporting a class the disk does not have. Keys under
-// csi.storage.k8s.io/ are metadata a sidecar adds (csi-resizer
-// --extra-modify-metadata: PVC and PV names), not VAC parameters: skipped.
+// leaves the PVC reporting a class the disk does not have. The three PVC and
+// PV name keys csi-resizer adds with --extra-modify-metadata are metadata, not
+// VAC parameters: skipped. Any other csi.storage.k8s.io/ key is refused like
+// any unknown key, as aws-ebs-csi-driver does.
 func parseVACMutableParameters(params map[string]string) (*cloud.ModifyDiskOptions, error) {
 	options := cloud.ModifyDiskOptions{}
 
 	for key, value := range params {
-		if strings.HasPrefix(key, csiMetadataKeyPrefix) {
-			continue
-		}
 		switch key {
+		case PVCNameKey, PVCNamespaceKey, PVNameKey:
+			continue
 		case VolumeTypeKey, AnnotationModificationKeyVolumeType:
 			if value == "" {
 				return nil, ErrInvalidVACParameter(fmt.Sprintf("%s is empty", key))
