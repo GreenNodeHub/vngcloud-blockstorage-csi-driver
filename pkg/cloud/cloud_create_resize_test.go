@@ -261,3 +261,16 @@ func TestResizeOrModifyDiskRejectsAnUnknownTypeID(t *ltesting.T) {
 		t.Fatalf("resizes = %q, want none", resizes)
 	}
 }
+
+// The volume's own type gone from the catalog is not the target's fault: the
+// change stays retryable instead of being marked infeasible.
+func TestResizeOrModifyDiskKeepsAMissingCurrentTypeRetryable(t *ltesting.T) {
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	fake.missingType = testTypeSource
+	c := newFakeVServerCloud(t, fake)
+
+	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeTarget})
+	if err == nil || lerrors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("ResizeOrModifyDisk() = %v, want a retryable error", err)
+	}
+}

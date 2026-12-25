@@ -477,10 +477,10 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 	// The volume types are different => so please check the zone a same
 	same, sdkErr2 := s.checkSameZone(options.VolumeType, volume.VolumeTypeID)
 	if sdkErr2 != nil {
-		// The volume's own type exists, so a type that is not found is the
-		// target one: a user mistake (a VAC naming a wrong vtype- ID), not a
-		// failure to retry.
-		if sdkErr2.IsError(lsdkErrs.EcVServerVolumeTypeNotFound) {
+		// The target type not found is a user mistake (a VAC naming a wrong
+		// vtype- ID), not a failure to retry. Only the target: the volume's
+		// own type gone from the catalog says nothing against the target.
+		if sdkErr2.IsError(lsdkErrs.EcVServerVolumeTypeNotFound) && sdkErr2.GetParameters()["volumeTypeId"] == options.VolumeType {
 			return 0, lfmt.Errorf("%w: volume type %q does not exist: %v", ErrInvalidArgument, options.VolumeType, sdkErr2.GetError())
 		}
 		return 0, iaasError{lserr.NewError(sdkErr2)}
