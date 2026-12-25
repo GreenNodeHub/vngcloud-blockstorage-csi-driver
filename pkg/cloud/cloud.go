@@ -108,7 +108,12 @@ func (s *cloud) EitherCreateResizeVolume(pctx lctx.Context, preq lsdkVolumeV2.IC
 		llog.InfoS("[INFO] - EitherCreateResizeVolume: Resize the volume", "volumeID", vol.Id, "newSize", preq.GetSize(), "newVolumeType", newVolumeType)
 		if _, err := s.ResizeOrModifyDisk(pctx, vol.Id, lsutil.GiBToBytes(preq.GetSize()), &ModifyDiskOptions{VolumeType: newVolumeType}); err != nil {
 			llog.ErrorS(err, "[ERROR] - EitherCreateResizeVolume: Failed to resize the volume", "volumeID", vol.Id)
-			// The message is what the PVC event shows: keep the cause there.
+			// An IaaS failure keeps its codes, so the PVC event and the metric
+			// get the right reason; any other failure keeps its cause as the
+			// message the PVC event shows.
+			if ierr, ok := asIaaSError(err); ok {
+				return nil, ierr
+			}
 			return nil, lserr.NewError(new(lsdkErrs.SdkError).WithErrorCode(lsdkErrs.EcUnknownError).WithMessage(err.Error()).WithErrors(err))
 		}
 
@@ -446,13 +451,13 @@ func (s *cloud) IsDetachedFrom(pctx lctx.Context, pinstanceId, pvolumeId string)
 func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBytes int64, options *ModifyDiskOptions) (newSize int64, err error) {
 	client, ierr := s.projectClient()
 	if ierr != nil {
-		return 0, ierr.GetError()
+		return 0, iaasError{ierr}
 	}
 
 	newSizeGiB := uint64(lsutil.RoundUpGiB(newSizeBytes))
 	volume, sdkErr := s.GetVolume(volumeID)
 	if sdkErr != nil {
-		return 0, sdkErr.GetError()
+		return 0, iaasError{sdkErr}
 	}
 
 	if newSizeGiB < volume.Size {
@@ -472,7 +477,13 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 	// The volume types are different => so please check the zone a same
 	same, sdkErr2 := s.checkSameZone(options.VolumeType, volume.VolumeTypeID)
 	if sdkErr2 != nil {
-		return 0, sdkErr2.GetError()
+		// The volume's own type exists, so a type that is not found is the
+		// target one: a user mistake (a VAC naming a wrong vtype- ID), not a
+		// failure to retry.
+		if sdkErr2.IsError(lsdkErrs.EcVServerVolumeTypeNotFound) {
+			return 0, lfmt.Errorf("%w: volume type %q does not exist: %v", ErrInvalidArgument, options.VolumeType, sdkErr2.GetError())
+		}
+		return 0, iaasError{lserr.NewError(sdkErr2)}
 	} else if !same {
 		// vServer refuses to resize an attached volume into another volume
 		// type zone ("New volume type must be same zone") and only migrates a
@@ -486,14 +497,14 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 
 		// The target volume type lives in another zone => migrate before resizing.
 		if ierr := s.migrateVolumeToType(pctx, volume, volumeID, options.VolumeType); ierr != nil {
-			return 0, ierr.GetError()
+			return 0, iaasError{ierr}
 		}
 	}
 
 	opt := lsdkVolumeV2.NewResizeBlockVolumeByIdRequest(volumeID, options.VolumeType, int(newSizeGiB))
 	_, sdkErr = client.VServerGateway().V2().VolumeService().ResizeBlockVolumeById(opt)
 	if sdkErr != nil && !sdkErr.IsError(lsdkErrs.EcVServerVolumeUnchanged) {
-		return 0, sdkErr.GetError()
+		return 0, iaasError{lserr.NewError(sdkErr)}
 	}
 
 	settled, err := s.waitVolumeAchieveStatus(pctx, volumeID, volumeArchivedStatus)

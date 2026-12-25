@@ -30,8 +30,12 @@ type fakeVServer struct {
 	// ignoreResize accepts a resize (202) but leaves the volume as it was,
 	// the way an asynchronous change that failed on vServer looks.
 	ignoreResize bool
-	resizes      []string // path + " " + body
-	migrates     []string
+	// resizeStatus, when set, is the HTTP status every resize fails with.
+	resizeStatus int
+	// missingType is a volume type ID the GET answers as not found.
+	missingType string
+	resizes     []string // path + " " + body
+	migrates    []string
 }
 
 func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
@@ -58,6 +62,11 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 		_, _ = lfmt.Fprintf(w, `{"data":%s}`, s.volumeJSON())
 	case r.Method == lhttp.MethodGet && lstr.Contains(r.URL.Path, "/volume_types/"):
 		id := r.URL.Path[lstr.LastIndex(r.URL.Path, "/")+1:]
+		if id == s.missingType {
+			w.WriteHeader(lhttp.StatusNotFound)
+			_, _ = lfmt.Fprintf(w, `{"message":"Cannot get volume type with id %s"}`, id)
+			return
+		}
 		zone := "zone-nvme"
 		if id == testTypeOtherZone {
 			zone = "zone-ssd"
@@ -66,6 +75,11 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 	case r.Method == lhttp.MethodPut && lstr.HasSuffix(r.URL.Path, "/resize"):
 		body, _ := lio.ReadAll(r.Body)
 		s.resizes = append(s.resizes, r.URL.Path+" "+string(body))
+		if s.resizeStatus != 0 {
+			w.WriteHeader(s.resizeStatus)
+			_, _ = lfmt.Fprint(w, `{"message":"refused"}`)
+			return
+		}
 
 		var req struct {
 			NewSize      int    `json:"newSize"`
@@ -211,5 +225,39 @@ func TestResizeOrModifyDiskMigratesAnAvailableVolumeWithAStaleVmId(t *ltesting.T
 	}
 	if migrates := fake.gotMigrates(); len(migrates) != 1 {
 		t.Fatalf("migrates = %q, want one", migrates)
+	}
+}
+
+// A failed resize on a CreateVolume retry keeps the IaaS status, so the PVC
+// event and the metric name the real reason instead of "unknown".
+func TestEitherCreateResizeVolumeKeepsTheIaaSErrorClass(t *ltesting.T) {
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	fake.resizeStatus = lhttp.StatusForbidden
+	c := newFakeVServerCloud(t, fake)
+
+	_, ierr := c.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 30))
+	if ierr == nil {
+		t.Fatal("EitherCreateResizeVolume() = nil error, want the refused resize")
+	}
+	if got := Classify(ierr).Reason; got != ReasonIaaSPermissionDenied {
+		t.Fatalf("Classify() reason = %q, want %q", got, ReasonIaaSPermissionDenied)
+	}
+}
+
+// A vtype- ID that does not exist is the user's mistake: ErrInvalidArgument,
+// which the modify path turns into InvalidArgument, so csi-resizer marks the
+// change infeasible instead of retrying it against the project's API quota.
+func TestResizeOrModifyDiskRejectsAnUnknownTypeID(t *ltesting.T) {
+	const missing = "vtype-does-not-exist"
+	fake := newFakeVServer(testTypeSource, "IN-USE")
+	fake.missingType = missing
+	c := newFakeVServerCloud(t, fake)
+
+	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: missing})
+	if !lerrors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("ResizeOrModifyDisk() = %v, want ErrInvalidArgument", err)
+	}
+	if resizes := fake.gotResizes(); len(resizes) != 0 {
+		t.Fatalf("resizes = %q, want none", resizes)
 	}
 }

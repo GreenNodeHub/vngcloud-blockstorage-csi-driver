@@ -212,6 +212,17 @@ func TestControllerModifyVolumeNeedsDetachIsFailedPrecondition(t *ltesting.T) {
 	}
 }
 
+// A vtype- ID that vServer does not know comes back from the cloud as
+// ErrInvalidArgument: csi-resizer must see InvalidArgument, an infeasible
+// change, not a code it retries.
+func TestControllerModifyVolumeUnknownTypeIDIsInvalidArgument(t *ltesting.T) {
+	pcloud := &modifyCloud{resizeErr: lfmt.Errorf("%w: volume type %q does not exist", lscloud.ErrInvalidArgument, vacTestTypeID)}
+	svc := newModifyTestService(pcloud)
+
+	_, err := svc.ControllerModifyVolume(lctx.Background(), modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
+	assertInvalidArgument(t, err)
+}
+
 func (s *modifyCloud) ExpandVolume(_ lctx.Context, _, pvolumeTypeID string, pnewSizeGiB uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
