@@ -105,9 +105,10 @@ func (s *controllerService) modifyVolumeWithCoalescing(ctx context.Context, volu
 		}
 	case <-ctx.Done():
 		// The batch goes on in its own goroutine and may still change the
-		// disk. A non-final code makes csi-resizer treat the change as
-		// uncertain and call the driver again, instead of rolling the PVC
-		// back to its old class without a call while the disk moves on.
+		// disk. A non-final code makes csi-resizer mark the change uncertain:
+		// it keeps the PVC on this target and calls the driver again until it
+		// ends, rather than switching to a new class while the disk may still
+		// be moving to this one.
 		return status.Errorf(codes.DeadlineExceeded, "Could not modify volume %q: the request ended while the change may still be in progress", volume)
 	}
 

@@ -92,6 +92,10 @@ const (
 	// volumeTypeIDPrefix starts every vServer volume type ID
 	// (vtype-<uuid>); a VAC value without it is a type name.
 	volumeTypeIDPrefix = "vtype-"
+
+	// csiMetadataKeyPrefix starts the keys the CSI sidecars add to parameters
+	// (e.g. csi.storage.k8s.io/pvc/name), never set by a user.
+	csiMetadataKeyPrefix = "csi.storage.k8s.io/"
 )
 
 var (

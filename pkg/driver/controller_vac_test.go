@@ -71,6 +71,7 @@ func TestParseVACMutableParameters(t *ltesting.T) {
 		{"both keys disagreeing", map[string]string{VolumeTypeKey: vacTestTypeName, AnnotationModificationKeyVolumeType: vacTestSCName}, "", true},
 		{"unknown key", map[string]string{vacTestUnknownKey: "5000"}, "", true},
 		{"empty value", map[string]string{VolumeTypeKey: ""}, "", true},
+		{"metadata csi-resizer adds with --extra-modify-metadata", map[string]string{VolumeTypeKey: vacTestTypeName, "csi.storage.k8s.io/pvc/name": "data", "csi.storage.k8s.io/pvc/namespace": "default", "csi.storage.k8s.io/pv/name": "pvc-1"}, vacTestTypeName, false},
 	}
 
 	for _, tc := range tcs {
