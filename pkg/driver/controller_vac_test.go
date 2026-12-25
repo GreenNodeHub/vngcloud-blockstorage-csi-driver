@@ -104,6 +104,8 @@ type modifyCloud struct {
 	resizeCalls  int
 	lookupResult string
 	resizeErr    error
+	// resizeTimeLeft is how long the ctx of the last resize had to run.
+	resizeTimeLeft ltime.Duration
 }
 
 func (s *modifyCloud) GetVolume(_ string) (*lsentity.Volume, lserr.IError) {
@@ -122,9 +124,13 @@ func (s *modifyCloud) GetVolumeTypeIdByName(pzoneID, _ string) (string, lserr.IE
 	return s.lookupResult, nil
 }
 
-func (s *modifyCloud) ResizeOrModifyDisk(_ lctx.Context, _ string, pnewSize int64, poptions *lscloud.ModifyDiskOptions) (int64, error) {
+func (s *modifyCloud) ResizeOrModifyDisk(pctx lctx.Context, _ string, pnewSize int64, poptions *lscloud.ModifyDiskOptions) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if deadline, ok := pctx.Deadline(); ok {
+		s.resizeTimeLeft = ltime.Until(deadline)
+	}
 
 	s.resizeCalls++
 	s.gotType, s.gotSize = poptions.VolumeType, pnewSize
@@ -306,6 +312,40 @@ func TestControllerModifyVolumeEndedRequestIsNotFinal(t *ltesting.T) {
 	_, err := svc.ControllerModifyVolume(ctx, modifyRequest(map[string]string{VolumeTypeKey: vacTestTypeID}))
 	if got := lstt.Code(err); got != lcodes.DeadlineExceeded {
 		t.Fatalf("code = %v (%v), want DeadlineExceeded", got, err)
+	}
+}
+
+// A batch that waited for the resize lock still gets the full time for its
+// own change: queued behind a long migration, it used to get only what the
+// wait left, and gave up minutes before vServer finished.
+func TestExecuteModifyVolumeGetsTheFullTimeAfterTheLock(t *ltesting.T) {
+	pcloud := &modifyCloud{}
+	svc := newModifyTestService(pcloud)
+
+	unlock, err := svc.modifyVolumeManager.lockVolume(lctx.Background(), vacTestVolumeID)
+	if err != nil {
+		t.Fatalf("lockVolume() = %v", err)
+	}
+
+	gen := svc.modifyVolumeManager.nextGeneration(vacTestVolumeID)
+	errs := make(chan error, 1)
+	go func() {
+		_, err := svc.executeModifyVolumeRequest(vacTestVolumeID, &modifyVolumeRequest{modifyDiskOptions: lscloud.ModifyDiskOptions{VolumeType: vacTestTypeID}}, gen)
+		errs <- err
+	}()
+
+	const held = 300 * ltime.Millisecond
+	ltime.Sleep(held)
+	unlock()
+	if err := <-errs; err != nil {
+		t.Fatalf("executeModifyVolumeRequest() = %v, want nil", err)
+	}
+
+	pcloud.mu.Lock()
+	left := pcloud.resizeTimeLeft
+	pcloud.mu.Unlock()
+	if left < DefaultTimeoutModifyChannel-held/2 {
+		t.Fatalf("the change had %v to run after a %v wait for the lock, want about %v", left, held, DefaultTimeoutModifyChannel)
 	}
 }
 

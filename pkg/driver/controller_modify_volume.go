@@ -235,10 +235,14 @@ func (s *controllerService) executeModifyVolumeRequest(volumeID string, req *mod
 	// have been coalesced from several callers; aws-ebs-csi-driver does exactly
 	// the same in its executeModifyVolumeRequest, except with 15s instead of 10
 	// minutes.
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeoutModifyChannel)
-	defer cancel()
+	//
+	// The wait for the resize lock has its own deadline: a batch that queued
+	// behind a long migration still gets the full time for its own change,
+	// instead of what the wait left of it.
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), DefaultTimeoutModifyChannel)
+	defer cancelLock()
 
-	unlock, err := s.modifyVolumeManager.lockVolume(ctx, volumeID)
+	unlock, err := s.modifyVolumeManager.lockVolume(lockCtx, volumeID)
 	if err != nil {
 		return 0, err
 	}
@@ -248,6 +252,9 @@ func (s *controllerService) executeModifyVolumeRequest(volumeID string, req *mod
 		klog.InfoS("Skipping a modify request superseded by a newer one", "volumeID", volumeID, "volumeType", req.modifyDiskOptions.VolumeType)
 		return 0, errModifySuperseded
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeoutModifyChannel)
+	defer cancel()
 
 	actualSizeGiB, err := s.cloud.ResizeOrModifyDisk(ctx, volumeID, req.newSize, &req.modifyDiskOptions)
 	if err != nil {
