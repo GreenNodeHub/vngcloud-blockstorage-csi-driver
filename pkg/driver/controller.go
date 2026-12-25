@@ -1254,7 +1254,7 @@ func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, pr
 
 	// The lookup answers with the name itself when the zone has no such type:
 	// a user mistake in the StorageClass or the VAC, not an IaaS failure.
-	if volumeTypeId == volType && isVolumeTypeName(volType) {
+	if volumeTypeId == volType && !lstr.HasPrefix(volType, volumeTypeIDPrefix) {
 		return "", 0, ErrVolumeTypeNotFound(volType, zoneID)
 	}
 

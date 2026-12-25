@@ -187,8 +187,13 @@ func TestEitherCreateResizeVolumeFailsWhenTheVolumeDoesNotReachTheTarget(t *ltes
 	fake.ignoreResize = true
 	c := newFakeVServerCloud(t, fake)
 
-	if vol, ierr := c.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 30)); ierr == nil {
+	vol, ierr := c.EitherCreateResizeVolume(lctx.Background(), lsdkVolumeV2.NewCreateBlockVolumeRequest("pvc-1", testTypeTarget, 30))
+	if ierr == nil {
 		t.Fatalf("EitherCreateResizeVolume() = %+v, nil error; want an error for a volume still on %s", vol, testTypeSource)
+	}
+	// The PVC event carries the message: an empty one hides the cause.
+	if ierr.GetMessage() == "" {
+		t.Fatalf("EitherCreateResizeVolume() error %v has an empty message", ierr.GetError())
 	}
 }
 

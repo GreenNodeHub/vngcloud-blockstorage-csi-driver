@@ -108,7 +108,8 @@ func (s *cloud) EitherCreateResizeVolume(pctx lctx.Context, preq lsdkVolumeV2.IC
 		llog.InfoS("[INFO] - EitherCreateResizeVolume: Resize the volume", "volumeID", vol.Id, "newSize", preq.GetSize(), "newVolumeType", newVolumeType)
 		if _, err := s.ResizeOrModifyDisk(pctx, vol.Id, lsutil.GiBToBytes(preq.GetSize()), &ModifyDiskOptions{VolumeType: newVolumeType}); err != nil {
 			llog.ErrorS(err, "[ERROR] - EitherCreateResizeVolume: Failed to resize the volume", "volumeID", vol.Id)
-			return nil, lserr.NewError(new(lsdkErrs.SdkError).WithErrors(err))
+			// The message is what the PVC event shows: keep the cause there.
+			return nil, lserr.NewError(new(lsdkErrs.SdkError).WithErrorCode(lsdkErrs.EcUnknownError).WithMessage(err.Error()).WithErrors(err))
 		}
 
 		return s.GetVolume(vol.Id)

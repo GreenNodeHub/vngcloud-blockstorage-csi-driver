@@ -399,16 +399,21 @@ func TestCreateVolumeChecksMinSizeOfTheVACType(t *ltesting.T) {
 }
 
 // A VAC naming a type the zone does not have is the user's mistake: an
-// InvalidArgument before any create, not an IaaS error.
+// InvalidArgument before any create, not an IaaS error. That holds for any
+// value that is not a vtype- ID, whatever its shape, as on the modify path.
 func TestCreateVolumeRejectsAnUnknownVACType(t *ltesting.T) {
-	pcloud := &vacCreateCloud{}
-	svc, _ := newCreateTestService(pcloud)
+	for _, ptype := range []string{vacTestUnknownType, "nvme", "nvme-iops-5000"} {
+		t.Run(ptype, func(t *ltesting.T) {
+			pcloud := &vacCreateCloud{}
+			svc, _ := newCreateTestService(pcloud)
 
-	_, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{VolumeTypeKey: vacTestUnknownType}))
-	assertInvalidArgument(t, err)
+			_, err := svc.CreateVolume(lctx.Background(), vacCreateRequest(40*createTestGiB, map[string]string{VolumeTypeKey: ptype}))
+			assertInvalidArgument(t, err)
 
-	if pcloud.gotCreateType != "" {
-		t.Fatalf("created with type %q, want no create", pcloud.gotCreateType)
+			if pcloud.gotCreateType != "" {
+				t.Fatalf("created with type %q, want no create", pcloud.gotCreateType)
+			}
+		})
 	}
 }
 

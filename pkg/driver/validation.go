@@ -249,10 +249,3 @@ func validateDeleteSnapshotRequest(req *lcsi.DeleteSnapshotRequest) error {
 	}
 	return nil
 }
-
-// isVolumeTypeName reports whether ptype is a volume type name such as
-// nvme-iops5000 (family, dash, tier) rather than a vtype- ID. Only a name can
-// go unresolved; anything else is passed to the IaaS as it is.
-func isVolumeTypeName(ptype string) bool {
-	return !strings.HasPrefix(ptype, volumeTypeIDPrefix) && len(strings.Split(ptype, "-")) == 2
-}
