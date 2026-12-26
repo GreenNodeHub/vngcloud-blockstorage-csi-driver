@@ -11,11 +11,22 @@ import (
 	lstr "strings"
 	lsync "sync"
 	ltesting "testing"
+	ltime "time"
 
 	lsdkVolumeV2 "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/services/volume/v2"
+	lwait "k8s.io/apimachinery/pkg/util/wait"
 )
 
 const testTypeOtherZone = "vtype-other-zone"
+
+// The migrate commands as they appear in the request body.
+const (
+	initMigrate    = string(lsdkVolumeV2.InitMigrateAction)
+	migrate        = string(lsdkVolumeV2.ProcessMigrateAction)
+	confirmMigrate = string(lsdkVolumeV2.ConfirmMigrateAction)
+)
+
+const statusMigrating = "MIGRATING"
 
 // fakeVServer is a vServer with one volume. It answers the IAM token, the list
 // by name, the GET of the volume and of a volume type, and the resize, which
@@ -36,8 +47,13 @@ type fakeVServer struct {
 	missingType string
 	// volumeMissing makes the GET of the volume answer not found.
 	volumeMissing bool
-	resizes       []string // path + " " + body
-	migrates      []string
+	// migration, when set, answers the migrate commands. It gets the action
+	// asked for and returns the HTTP status and error message; it runs with
+	// mu held and may change the volume.
+	migration    func(paction string) (int, string)
+	migrateState string
+	resizes      []string // path + " " + body
+	migrates     []string // actions
 }
 
 func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
@@ -45,8 +61,8 @@ func newFakeVServer(pvolumeType, pstatus string) *fakeVServer {
 }
 
 func (s *fakeVServer) volumeJSON() string {
-	return lfmt.Sprintf(`{"uuid":%q,"name":"pvc-1","size":%d,"status":%q,"volumeTypeId":%q,"serverId":%q}`,
-		testVolumeId, s.size, s.status, s.volumeType, s.serverID)
+	return lfmt.Sprintf(`{"uuid":%q,"name":"pvc-1","size":%d,"status":%q,"volumeTypeId":%q,"serverId":%q,"migrateState":%q}`,
+		testVolumeId, s.size, s.status, s.volumeType, s.serverID, s.migrateState)
 }
 
 func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
@@ -100,8 +116,22 @@ func (s *fakeVServer) ServeHTTP(w lhttp.ResponseWriter, r *lhttp.Request) {
 		w.WriteHeader(lhttp.StatusAccepted)
 		_, _ = lfmt.Fprintf(w, `{"data":%s}`, s.volumeJSON())
 	case lstr.HasSuffix(r.URL.Path, "/change-device-type"):
-		s.migrates = append(s.migrates, r.URL.Path)
-		w.WriteHeader(lhttp.StatusInternalServerError)
+		var req struct {
+			Action string `json:"action"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.migrates = append(s.migrates, req.Action)
+
+		if s.migration == nil {
+			w.WriteHeader(lhttp.StatusInternalServerError)
+			return
+		}
+
+		status, msg := s.migration(req.Action)
+		w.WriteHeader(status)
+		if msg != "" {
+			_, _ = lfmt.Fprintf(w, `{"message":%q}`, msg)
+		}
 	default:
 		w.WriteHeader(lhttp.StatusNotFound)
 	}
@@ -232,6 +262,109 @@ func TestResizeOrModifyDiskMigratesAnAvailableVolumeWithAStaleVmId(t *ltesting.T
 	}
 	if migrates := fake.gotMigrates(); len(migrates) != 1 {
 		t.Fatalf("migrates = %q, want one", migrates)
+	}
+}
+
+// fastMigrationPolls shortens the wait for a migration to psteps polls, 1ms
+// apart.
+func fastMigrationPolls(t *ltesting.T, psteps int) {
+	t.Helper()
+
+	prev := volumeMigrationBackoff
+	volumeMigrationBackoff = lwait.Backoff{Duration: ltime.Millisecond, Factor: 1, Steps: psteps}
+	t.Cleanup(func() { volumeMigrationBackoff = prev })
+}
+
+// vServer migrates in three commands and stops after each one, still
+// MIGRATING, until the next arrives. While a step runs it refuses any command.
+func TestResizeOrModifyDiskDrivesEveryStepOfAMigration(t *ltesting.T) {
+	fastMigrationPolls(t, 20)
+
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	running := 0 // commands still refused before the current step is over
+	fake.migration = func(paction string) (int, string) {
+		const refused = "This volume cannot initialize migration because state is "
+
+		if running > 0 {
+			running--
+			return lhttp.StatusBadRequest, refused + "migrating"
+		}
+
+		switch {
+		case fake.migrateState == "" && paction == initMigrate:
+			fake.status, fake.migrateState, running = statusMigrating, initMigrate, 2
+		case fake.migrateState == initMigrate && paction == migrate:
+			fake.migrateState, running = migrate, 2
+		case fake.migrateState == initMigrate:
+			return lhttp.StatusBadRequest, refused + "ready to migrate difference"
+		case fake.migrateState == migrate && paction == confirmMigrate:
+			fake.status, fake.migrateState, fake.volumeType = "AVAILABLE", "", testTypeOtherZone
+		case fake.migrateState == migrate:
+			return lhttp.StatusBadRequest, refused + "confirm final migration"
+		}
+
+		return lhttp.StatusNoContent, ""
+	}
+	c := newFakeVServerCloud(t, fake)
+
+	if _, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeOtherZone}); err != nil {
+		t.Fatalf("ResizeOrModifyDisk() = %v; migrate commands sent: %q", err, fake.gotMigrates())
+	}
+}
+
+// A volume left MIGRATING by an earlier request, one that timed out or a
+// controller that restarted, is picked up where it stands.
+func TestResizeOrModifyDiskResumesAMigrationThatWaitsForItsLastStep(t *ltesting.T) {
+	fastMigrationPolls(t, 5)
+
+	fake := newFakeVServer(testTypeSource, statusMigrating)
+	fake.migration = func(paction string) (int, string) {
+		if paction != confirmMigrate {
+			return lhttp.StatusBadRequest, "This volume cannot initialize migration because state is confirm final migration"
+		}
+		fake.status, fake.volumeType = "AVAILABLE", testTypeOtherZone
+		return lhttp.StatusNoContent, ""
+	}
+	c := newFakeVServerCloud(t, fake)
+
+	if _, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeOtherZone}); err != nil {
+		t.Fatalf("ResizeOrModifyDisk() = %v; migrate commands sent: %q", err, fake.gotMigrates())
+	}
+}
+
+// A command that fails while the migration runs does not end the wait. The
+// commands stay bounded by the polls: they draw on the project's API quota.
+func TestResizeOrModifyDiskKeepsWaitingWhenAMigrateCommandFails(t *ltesting.T) {
+	const polls = 4
+	fastMigrationPolls(t, polls)
+
+	fake := newFakeVServer(testTypeSource, statusMigrating)
+	fake.migration = func(string) (int, string) { return lhttp.StatusBadRequest, "some new error" }
+	c := newFakeVServerCloud(t, fake)
+
+	_, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeOtherZone})
+	if err == nil {
+		t.Fatal("ResizeOrModifyDisk() = nil, want an error for a volume still migrating")
+	}
+	if migrates := fake.gotMigrates(); len(migrates) != polls {
+		t.Fatalf("migrate commands = %q, want one per poll (%d)", migrates, polls)
+	}
+}
+
+// A volume that is not MIGRATING gets the one command that starts the
+// migration: sending it at every poll would start a failed one over and over.
+func TestResizeOrModifyDiskStartsAMigrationOnce(t *ltesting.T) {
+	fastMigrationPolls(t, 4)
+
+	fake := newFakeVServer(testTypeSource, "AVAILABLE")
+	fake.migration = func(string) (int, string) { return lhttp.StatusNoContent, "" }
+	c := newFakeVServerCloud(t, fake)
+
+	if _, err := c.ResizeOrModifyDisk(lctx.Background(), testVolumeId, 0, &ModifyDiskOptions{VolumeType: testTypeOtherZone}); err == nil {
+		t.Fatal("ResizeOrModifyDisk() = nil, want an error for a volume that never changed type")
+	}
+	if migrates := fake.gotMigrates(); len(migrates) != 1 {
+		t.Fatalf("migrate commands = %q, want one", migrates)
 	}
 }
 
