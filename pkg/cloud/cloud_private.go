@@ -4,6 +4,7 @@ import (
 	lctx "context"
 	lfmt "fmt"
 	lstr "strings"
+	lsync "sync"
 	ltime "time"
 
 	ljset "github.com/cuongpiger/joat/data-structure/set"
@@ -417,6 +418,7 @@ func (s *cloud) checkSameZone(pvolTypeA, pvolTypeB string) (bool, lsdkErrs.IErro
 	var (
 		zoneSet = ljset.NewSet[string]()
 		sdkErr  lsdkErrs.IError
+		errMu   lsync.Mutex
 	)
 
 	group, _ := lerrgroup.WithContext(lctx.TODO())
@@ -425,7 +427,9 @@ func (s *cloud) checkSameZone(pvolTypeA, pvolTypeB string) (bool, lsdkErrs.IErro
 		group.Go(func() error {
 			vol, err := s.GetVolumeTypeById(tmpVolType)
 			if err != nil {
+				errMu.Lock()
 				sdkErr = err
+				errMu.Unlock()
 				return err.GetError()
 			}
 

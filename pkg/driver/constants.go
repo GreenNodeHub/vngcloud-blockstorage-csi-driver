@@ -88,6 +88,15 @@ const (
 	IsPoc = "ispoc"
 
 	AnnotationModificationKeyVolumeType = "volume-type"
+
+	// volumeTypeIDPrefix starts every vServer volume type ID
+	// (vtype-<uuid>); a VAC value without it is a type name.
+	volumeTypeIDPrefix = "vtype-"
+
+	// PVNameKey contains the name of the PV; csi-resizer adds it, with
+	// PVCNameKey and PVCNamespaceKey, to the parameters of
+	// ControllerModifyVolume when run with --extra-modify-metadata.
+	PVNameKey = "csi.storage.k8s.io/pv/name"
 )
 
 var (

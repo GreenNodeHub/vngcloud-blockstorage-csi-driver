@@ -170,7 +170,7 @@ type createFailCloud struct {
 	createHappyCloud
 }
 
-func (createFailCloud) EitherCreateResizeVolume(_ lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
+func (createFailCloud) EitherCreateResizeVolume(_ lctx.Context, _ lsdkVolumeV2.ICreateBlockVolumeRequest) (*lsentity.Volume, lserr.IError) {
 	return nil, volumeQuotaError()
 }
 

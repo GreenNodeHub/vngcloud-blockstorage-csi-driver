@@ -13,6 +13,8 @@ import (
 	lvmrpc "github.com/vngcloud/vngcloud-csi-volume-modifier/pkg/rpc"
 	lsdkEntity "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/entity"
 	lsdkErrs "github.com/vngcloud/vngcloud-go-sdk/v2/vngcloud/sdk_error"
+	lcodes "google.golang.org/grpc/codes"
+	lstt "google.golang.org/grpc/status"
 	lts "google.golang.org/protobuf/types/known/timestamppb"
 	lcoreV1 "k8s.io/api/core/v1"
 	lk8srecord "k8s.io/client-go/tools/record"
@@ -99,6 +101,14 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		return nil, err
 	}
 
+	vacOpts, err := parseVACMutableParameters(preq.GetMutableParameters())
+	if err != nil {
+		llog.ErrorS(err, "[ERROR] - CreateVolume: Invalid VolumeAttributesClass", "volumeName", preq.GetName())
+		ns, name := getCreateVolumeRequestNamespacedName(preq)
+		s.k8sClient.PersistentVolumeClaimEventWarning(pctx, ns, name, "CsiCreateVolumeInvalidRequest", err.Error())
+		return nil, err
+	}
+
 	volName := preq.GetName()              // get the name of the volume, always in the format of pvc-<random-uuid>
 	volCap := preq.GetVolumeCapabilities() // get volume capabilities
 	multiAttach := isMultiAttach(volCap)   // check if the volume is multi-attach, true if multi-attach, false otherwise
@@ -120,9 +130,14 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 	llog.V(5).InfoS("[INFO] - CreateVolume: availability zone", "portalZone", portalZone)
 
 	// Validate volume size, if volume size is less than the default volume size of cloud provider, set it to the default volume size
-	volumeTypeId, volSizeBytes, err := s.getVolSizeBytes(pctx, portalZone, preq)
+	volumeTypeId, volSizeBytes, err := s.getVolSizeBytes(pctx, portalZone, preq, vacOpts.VolumeType)
 	if err != nil {
 		llog.ErrorS(err, "[ERROR] - CreateVolume: Failed to get volume size")
+		// A wrong type or a too small size is the request's fault: keep the
+		// InvalidArgument instead of turning it into an Internal error.
+		if lstt.Code(err) == lcodes.InvalidArgument {
+			return nil, err
+		}
 		return nil, ErrFailedToValidateVolumeSize(preq.GetName(), err)
 	}
 
@@ -220,7 +235,6 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		}
 	}
 
-	modifyOpts, _ := parseModifyVolumeParameters(preq.GetMutableParameters())
 	volumeSource := preq.GetVolumeContentSource()
 	if volumeSource != nil {
 		if _, ok := volumeSource.GetType().(*lcsi.VolumeContentSource_Snapshot); !ok {
@@ -250,7 +264,6 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 	cvr = cvr.WithVolumeName(volName).
 		WithMultiAttach(multiAttach).
 		WithVolumeSize(uint64(lsutil.RoundUpSize(volSizeBytes, 1024*1024*1024))).
-		WithVolumeTypeID(modifyOpts.VolumeType).
 		WithClusterID(s.getClusterID())
 
 	// Get the proper PVC from the API server
@@ -262,14 +275,19 @@ func (s *controllerService) CreateVolume(pctx lctx.Context, preq *lcsi.CreateVol
 		return nil, ierr.GetError()
 	}
 
-	cvr = cvr.WithVolumeTypeID(pvc.GetCsiVolumeTypeAnnotation())
+	// The volume-type annotation predates VolumeAttributesClass. A VAC wins:
+	// csi-provisioner records it as applied, so a disk of another type would
+	// never be corrected by csi-resizer.
+	if vacOpts.VolumeType == "" {
+		cvr = cvr.WithVolumeTypeID(pvc.GetCsiVolumeTypeAnnotation())
+	}
 
 	// Check if the PVC annotations include the encrypted key
 	if pvc.GetCsiEncryptedAnnotation() != "" {
 		cvr = cvr.WithEncrypted(pvc.GetCsiEncryptedAnnotation())
 	}
 
-	newVol, sdkErr := s.cloud.EitherCreateResizeVolume(cvr.ToSdkCreateVolumeRequest())
+	newVol, sdkErr := s.cloud.EitherCreateResizeVolume(pctx, cvr.ToSdkCreateVolumeRequest())
 	if sdkErr != nil {
 		llog.ErrorS(sdkErr.GetError(), "[ERROR] - CreateVolume: failed to create volume", "errMsg", sdkErr.GetErrorMessages())
 		s.reportCreateIaaSError(pctx, preq, sdkErr)
@@ -1034,6 +1052,9 @@ func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi
 	volume, err := s.cloud.GetVolume(volumeID)
 	if err != nil {
 		llog.ErrorS(err.GetError(), "ControllerExpandVolume: failed to get volume", "volumeID", volumeID)
+		if err.IsError(lsdkErrs.EcVServerVolumeNotFound) {
+			return nil, ErrVolumeNotFound(volumeID)
+		}
 		return nil, ErrFailedToGetVolume(volumeID)
 	}
 
@@ -1052,7 +1073,18 @@ func (s *controllerService) ControllerExpandVolume(pctx lctx.Context, preq *lcsi
 
 	llog.V(5).InfoS("ControllerExpandVolume: expanding volume", "volumeID", volumeID, "newSize", volSizeGB)
 	// Expand the volume
-	err1 := s.cloud.ExpandVolume(pctx, volumeID, volume.VolumeTypeID, volSizeGB)
+	// Under the volume's resize lock and with no type: ResizeOrModifyDisk then
+	// keeps the type it reads, after any type change of a
+	// ControllerModifyVolume has settled. Sending volume.VolumeTypeID, read
+	// before the lock, could undo such a change.
+	unlock, lockErr := s.modifyVolumeManager.lockVolume(pctx, volumeID)
+	if lockErr != nil {
+		llog.ErrorS(lockErr, "ControllerExpandVolume: a type change of the volume is still running", "volumeID", volumeID)
+		return nil, ErrFailedToExpandVolume(volumeID, int64(volSizeGB))
+	}
+	defer unlock()
+
+	err1 := s.cloud.ExpandVolume(pctx, volumeID, "", volSizeGB)
 	if err1 != nil {
 		llog.ErrorS(err1, "ControllerExpandVolume: failed to expand volume", "volumeID", volumeID)
 		return nil, ErrFailedToExpandVolume(volumeID, int64(volSizeGB))
@@ -1073,9 +1105,14 @@ func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.
 		return nil, ErrVolumeIDNotProvided
 	}
 
-	options, err := parseModifyVolumeParameters(preq.GetMutableParameters())
+	options, err := parseVACMutableParameters(preq.GetMutableParameters())
 	if err != nil {
 		llog.ErrorS(err, "ControllerModifyVolume: invalid request")
+		return nil, err
+	}
+
+	if err = s.resolveVACVolumeType(volumeID, options); err != nil {
+		llog.ErrorS(err, "ControllerModifyVolume: failed to resolve the volume type", "volumeID", volumeID)
 		return nil, err
 	}
 
@@ -1086,6 +1123,38 @@ func (s *controllerService) ControllerModifyVolume(ctx lctx.Context, preq *lcsi.
 	}
 
 	return &lcsi.ControllerModifyVolumeResponse{}, nil
+}
+
+// resolveVACVolumeType turns a volume type name from a VolumeAttributesClass
+// into the type ID the resize API needs. A name only means something inside
+// one zone, the volume's, so it costs one GetVolume; an ID is passed through
+// without any call.
+func (s *controllerService) resolveVACVolumeType(pvolumeID string, poptions *lscloud.ModifyDiskOptions) error {
+	if poptions.VolumeType == "" || lstr.HasPrefix(poptions.VolumeType, volumeTypeIDPrefix) {
+		return nil
+	}
+
+	volume, ierr := s.cloud.GetVolume(pvolumeID)
+	if ierr != nil {
+		llog.ErrorS(ierr.GetError(), "resolveVACVolumeType: failed to get volume", "volumeID", pvolumeID)
+		if ierr.IsError(lsdkErrs.EcVServerVolumeNotFound) {
+			return ErrVolumeNotFound(pvolumeID)
+		}
+		return ErrFailedToGetVolume(pvolumeID)
+	}
+
+	typeID, ierr := s.cloud.GetVolumeTypeIdByName(volume.ZoneId, poptions.VolumeType)
+	if ierr != nil {
+		return ierr.GetError()
+	}
+
+	// The lookup answers with the name itself when the zone has no such type.
+	if typeID == poptions.VolumeType {
+		return ErrInvalidVACParameter(lfmt.Sprintf("volume type %q does not exist in the volume's zone", poptions.VolumeType))
+	}
+
+	poptions.VolumeType = typeID
+	return nil
 }
 
 func (s *controllerService) ModifyVolumeProperties(pctx lctx.Context, preq *lvmrpc.ModifyVolumePropertiesRequest) (*lvmrpc.ModifyVolumePropertiesResponse, error) {
@@ -1104,6 +1173,15 @@ func (s *controllerService) ModifyVolumeProperties(pctx lctx.Context, preq *lvmr
 		return nil, ErrOperationAlreadyExists(volumeID)
 	}
 	defer s.inFlight.Delete(volumeID)
+
+	// The same lock as ControllerExpandVolume and the VAC type change: the
+	// volume is read only once no other resize of it is running.
+	unlock, lockErr := s.modifyVolumeManager.lockVolume(pctx, volumeID)
+	if lockErr != nil {
+		llog.ErrorS(lockErr, "[ERROR] - ModifyVolumeProperties: Another resize of the volume is still running", "volumeID", volumeID)
+		return nil, ErrOperationAlreadyExists(volumeID)
+	}
+	defer unlock()
 
 	volume, errSdk := s.cloud.GetVolume(volumeID)
 	if errSdk != nil {
@@ -1157,7 +1235,12 @@ func (s *controllerService) getClusterID() string {
 // getVolSizeBytes takes pctx only so the three IaaS lookups below can report
 // their own failures - each of them used to discard the lserr.IError with
 // GetError(), which threw away the only thing the classifier can read.
-func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, preq *lcsi.CreateVolumeRequest) (volumeTypeId string, volSizeBytes int64, err error) {
+// getVolSizeBytes resolves the volume type of the request - the
+// VolumeAttributesClass type when there is one, else the StorageClass type,
+// else the project default - and checks the requested size against that
+// type's minimum. Without a VAC, CreateVolume may still swap the type for the
+// PVC's volume-type annotation afterwards, as it did before VACs.
+func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, preq *lcsi.CreateVolumeRequest, pvacType string) (volumeTypeId string, volSizeBytes int64, err error) {
 	// get the volume size that user provided
 	if preq.GetCapacityRange() != nil {
 		volSizeBytes = preq.GetCapacityRange().GetRequiredBytes()
@@ -1165,6 +1248,9 @@ func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, pr
 
 	// Get the volume type that user specified in the StorageClass
 	volType, ok := preq.GetParameters()[VolumeTypeKey]
+	if pvacType != "" {
+		volType, ok = pvacType, true
+	}
 	if !ok {
 		// If the user forget to specify the volume type, get the default volume type
 		tmpVolType, sdkErr := s.cloud.GetDefaultVolumeType()
@@ -1179,6 +1265,12 @@ func (s *controllerService) getVolSizeBytes(pctx lctx.Context, zoneID string, pr
 	if sdkErr != nil {
 		s.reportCreateIaaSError(pctx, preq, sdkErr)
 		return "", 0, sdkErr.GetError()
+	}
+
+	// The lookup answers with the name itself when the zone has no such type:
+	// a user mistake in the StorageClass or the VAC, not an IaaS failure.
+	if volumeTypeId == volType && !lstr.HasPrefix(volType, volumeTypeIDPrefix) {
+		return "", 0, ErrVolumeTypeNotFound(volType, zoneID)
 	}
 
 	// Get the minimum volume size allowed by the volume type
