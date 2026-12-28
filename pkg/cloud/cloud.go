@@ -522,13 +522,12 @@ func (s *cloud) ResizeOrModifyDisk(pctx lctx.Context, volumeID string, newSizeBy
 // migrateVolumeToType moves the volume to a volume type in another zone and
 // waits for completion.
 //
-// Same shape as DetachVolume: read state -> issue the command EXACTLY ONCE
-// (and only when no migration is already running) -> read-only poll with the
-// ctx as the deadline.
+// A migration on vServer takes three commands: INIT-MIGRATE, MIGRATE and
+// CONFIRM-MIGRATE. Between them the volume waits for the next command, still
+// MIGRATING, so sending the first one and then only reading waits forever.
+// requestMigration is therefore sent again while the wait finds the volume
+// MIGRATING. The wait's backoff paces it: 12 polls in about 10 minutes.
 //
-// Previously the migrate command sat inside the poll loop, and that loop used
-// NewBackOff(10, 10, true, 30m): with Revert=true the FIRST sleep is
-// floor((2^9-1)/2) = 255 seconds, while csi-resizer only waits 60.
 // The caller passes the volume it already holds - this used to be the third
 // sequential GET of the same object on the modify path.
 func (s *cloud) migrateVolumeToType(pctx lctx.Context, vol *lsentity.Volume, pvolumeId, ptargetType string) lserr.IError {
@@ -548,9 +547,7 @@ func (s *cloud) migrateVolumeToType(pctx lctx.Context, vol *lsentity.Volume, pvo
 		llog.InfoS("[INFO] - migrateVolumeToType: Migrating the volume",
 			"volumeId", pvolumeId, "volumeType", ptargetType)
 
-		if migErr := client.VServerGateway().V2().VolumeService().
-			MigrateBlockVolumeById(lsdkVolumeV2.NewMigrateBlockVolumeByIdRequest(pvolumeId, ptargetType).
-				WithConfirm(true)); migErr != nil {
+		if migErr := requestMigration(client, pvolumeId, ptargetType); migErr != nil {
 			if !errSetMigrateInProgress.ContainsOne(migErr.GetErrorCode()) {
 				llog.ErrorS(migErr.GetError(), "[ERROR] - migrateVolumeToType: Failed to migrate the volume", migErr.GetListParameters()...)
 				return lserr.NewError(migErr)
@@ -561,7 +558,35 @@ func (s *cloud) migrateVolumeToType(pctx lctx.Context, vol *lsentity.Volume, pvo
 		}
 	}
 
-	return s.waitVolumeMigrated(pctx, pvolumeId, ptargetType)
+	return s.waitVolumeMigrated(pctx, pvolumeId, ptargetType, func(pvol *lsdkEntity.Volume) {
+		if !lsentity.NewVolume(pvol).IsMigration() {
+			return
+		}
+
+		// An error does not end the wait: "still running" is the usual answer,
+		// and any other one may be gone at the next poll. It is logged with
+		// vServer's own message, the only trace of why a migration stands still.
+		if migErr := requestMigration(client, pvolumeId, ptargetType); migErr != nil {
+			llog.InfoS("[INFO] - migrateVolumeToType: The migration did not move to its next step",
+				"volumeId", pvolumeId, "migrateState", pvol.MigrateState,
+				"errorCode", migErr.GetStringErrorCode(), "message", migErr.GetMessage())
+
+			return
+		}
+
+		llog.InfoS("[INFO] - migrateVolumeToType: vServer accepted the next step of the migration",
+			"volumeId", pvolumeId, "migrateState", pvol.MigrateState)
+	})
+}
+
+// requestMigration sends INIT-MIGRATE. When vServer answers that the migration
+// is past that step, WithConfirm makes the SDK send the step it waits for
+// (MIGRATE or CONFIRM-MIGRATE) in the same call. While a step is running
+// vServer refuses the command with a code of errSetMigrateInProgress.
+func requestMigration(pclient lsdkClientV2.IClient, pvolumeId, ptargetType string) lsdkErrs.IError {
+	return pclient.VServerGateway().V2().VolumeService().
+		MigrateBlockVolumeById(lsdkVolumeV2.NewMigrateBlockVolumeByIdRequest(pvolumeId, ptargetType).
+			WithConfirm(true))
 }
 
 func (s *cloud) ModifyVolumeType(pctx lctx.Context, pvolumeId, pvolumeType string, psize int) lserr.IError {
@@ -588,7 +613,7 @@ func (s *cloud) ModifyVolumeType(pctx lctx.Context, pvolumeId, pvolumeType strin
 	// `ierr` verdict: if the volume never reached the target type within 20
 	// minutes, ierr stayed nil and the function reported SUCCESS. Now a timeout
 	// is returned as an error.
-	return s.waitVolumeMigrated(pctx, pvolumeId, pvolumeType)
+	return s.waitVolumeMigrated(pctx, pvolumeId, pvolumeType, nil)
 }
 
 func (s *cloud) ExpandVolume(pctx lctx.Context, volumeID, volumeTypeID string, newSize uint64) error {

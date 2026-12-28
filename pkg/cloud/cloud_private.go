@@ -125,7 +125,10 @@ type volumeWaitSpec struct {
 	// done-predicate already accepts ERROR (CanDelete does) leave this false.
 	failOnErrorState bool
 	done             func(pvol *lsdkEntity.Volume) bool
-	wrap             func(psdkErr lsdkErrs.IError) lserr.IError
+	// onPending, when set, runs after every poll that did not reach the goal.
+	// It serves an operation vServer does not finish on its own.
+	onPending func(pvol *lsdkEntity.Volume)
+	wrap      func(psdkErr lsdkErrs.IError) lserr.IError
 }
 
 // waitVolume is the single polling skeleton behind every volume wait.
@@ -168,6 +171,10 @@ func (s *cloud) waitVolume(pctx lctx.Context, pvolumeId string, pspec volumeWait
 
 		if pspec.failOnErrorState && vol.IsError() {
 			return false, lserr.ErrVolumeIsInErrorState(pvolumeId).GetError()
+		}
+
+		if pspec.onPending != nil {
+			pspec.onPending(vol)
 		}
 
 		return false, nil
@@ -313,9 +320,9 @@ func isMigratedToType(pvol *lsentity.Volume, ptargetType string) bool {
 }
 
 // waitVolumeMigrated polls until the volume reaches the target volume type.
-// Read-only - the migrate command was already issued once in
-// migrateVolumeToType.
-func (s *cloud) waitVolumeMigrated(pctx lctx.Context, pvolumeId, ptargetType string) lserr.IError {
+// The wait itself is read-only; ponPending (may be nil) runs after each poll
+// that finds the volume not there yet.
+func (s *cloud) waitVolumeMigrated(pctx lctx.Context, pvolumeId, ptargetType string, ponPending func(*lsdkEntity.Volume)) lserr.IError {
 	_, ierr := s.waitVolume(pctx, pvolumeId, volumeWaitSpec{
 		opName:  "waitVolumeMigrated",
 		backoff: volumeMigrationBackoff,
@@ -325,6 +332,7 @@ func (s *cloud) waitVolumeMigrated(pctx lctx.Context, pvolumeId, ptargetType str
 		done: func(pvol *lsdkEntity.Volume) bool {
 			return isMigratedToType(lsentity.NewVolume(pvol), ptargetType)
 		},
+		onPending: ponPending,
 		wrap: func(psdkErr lsdkErrs.IError) lserr.IError {
 			return lserr.ErrVolumeFailedToGet(pvolumeId, psdkErr)
 		},
