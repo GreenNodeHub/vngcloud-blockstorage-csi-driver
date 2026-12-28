@@ -1,3 +1,55 @@
+## [1.7.0](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.4...v1.7.0) (2026-12-28)
+
+### Features
+
+* **controller:** resolve VolumeAttributesClass volume types without the sidecar ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [885835e](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/885835ee0664869c18c8ad2e1fa1a196dd74aea5))
+  A VolumeAttributesClass reaches the driver as mutable_parameters on CreateVolume and ControllerModifyVolume. Until now the driver read only the "volume-type" key and passed its value to the IaaS as is, so a VAC using the StorageClass key "type", or a type name such as ssd-iops3000, did nothing or...
+
+
+### Bug Fixes
+
+* **cloud:** blame only the target type for a missing volume type ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [b552760](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/b552760325fb8335eb362ae5563dabda8d46d524))
+  ResizeOrModifyDisk turned any "volume type not found" from the zone check into InvalidArgument for the target type. When the volume's own type is the one gone from the catalog, the valid target was reported as missing and the change marked infeasible. Map it only when the missing ID is the target...
+
+* **cloud:** drive every step of a cross-zone volume migration ([!29](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/29), tytv2, [563919f](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/563919f5668e93595e6e9613aca203adfcdaa7d5))
+  vServer migrates a volume to a type of another zone (nvme <-> ssd) in three commands: INIT-MIGRATE, MIGRATE and CONFIRM-MIGRATE. The driver sent the first one and then only read the volume, and a retry did not send anything either while the volume was MIGRATING, so a migration that waits for its ...
+
+* **cloud:** keep the IaaS error class on resize and reject an unknown type ID ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [75cbf89](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/75cbf89f677595c90cf61de5b56fa947a188689b))
+  ResizeOrModifyDisk returns its IaaS failures wrapped so a caller can still read their status and SDK code. A CreateVolume retry whose resize fails now returns that error as is, so the PVC event and the IaaS error metric name the real reason (throttled, permission denied, ...) instead of "unknown".
+
+* **cloud:** resize an existing volume by its ID on a CreateVolume retry ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [eb02024](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/eb02024b04632e5310c73e614c6549aaa7cceb3a))
+  EitherCreateResizeVolume passed the volume type and the volume ID to NewResizeBlockVolumeByIdRequest in the wrong order, so the resize went to /volumes/<volume-type-id>/resize. A CreateVolume retry that found the disk of an earlier attempt with another type or a smaller size failed on every retry...
+
+* **cloud:** return the existing volume when its resize is unchanged ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [6e4f376](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/6e4f37698c39eb2966c2bb6a8127593cb44c6b65))
+  When vServer answers a resize with "volume size or volume type must be changed", the SDK returns no volume, and EitherCreateResizeVolume handed that nil on: CreateVolume then dereferenced it. With the resize now sent to the right volume ID this branch is reachable on a CreateVolume retry, so retu...
+
+* **controller:** accept sidecar metadata keys in VAC parameters ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [62c9844](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/62c9844232182628b20f5d752464d1130c538688))
+  csi-resizer --extra-modify-metadata adds csi.storage.k8s.io/pvc/name, pvc/namespace and pv/name to the mutable parameters. The VAC parser refused them as unknown keys, so every ControllerModifyVolume would be infeasible with that flag on. Keys under csi.storage.k8s.io/ are now skipped.
+
+* **controller:** align VAC handling with aws-ebs-csi-driver ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [8049651](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/80496519d6a963e092a093309a50f76b1aa20354))
+  Three gaps found by comparing with aws-ebs-csi-driver:
+
+* **controller:** give a modify batch its full time after the resize lock ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [e978a5b](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/e978a5b55a80b8d2dca6a03fae3209bd8dff18df))
+  executeModifyVolumeRequest started its 10-minute deadline before waiting for the volume's resize lock. Behind a long migration (seen on a dev cluster: ssd to nvme took more than 10 minutes), each queued batch spent most of its deadline waiting and gave up on the migration wait after one or two mi...
+
+* **controller:** let the VolumeAttributesClass type win over the volume-type annotation ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [586c133](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/586c1339a845dd248f480025673de706c93e2cff))
+  A PVC can keep the volume-type annotation of the volume-modifier sidecar era and name a VolumeAttributesClass too. CreateVolume checked the minimum size against the VAC type but then created the disk with the annotation's type, and csi-provisioner recorded the VAC as applied, so csi-resizer would...
+
+* **controller:** reject any unresolved volume type name and keep the resize error message ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [4bdda1d](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/4bdda1d52be68a120ffd76628c4601ae87ffbd7e))
+  CreateVolume now treats every value without the vtype- prefix that the zone lookup cannot resolve as an unknown type (InvalidArgument), the same rule as ControllerModifyVolume. Before, only names with exactly one dash got that answer; others reached GetVolumeTypeById and failed as Internal, so th...
+
+* **controller:** report an ended modify request as not final ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [690793e](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/690793e673b1fc43a6d1b50fa55372fd5a4b2d1a))
+  When the RPC ends before its coalesced batch is done, the batch goes on and may still change the disk. The driver answered Internal, a final code: csi-resizer took the volume as unchanged and could roll the PVC back to its old class without calling the driver while the disk moved on. Answer Deadl...
+
+* **controller:** serialise expand and type change with a per-volume lock ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [b61df3b](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/b61df3bc192609582baa9062454df1b08ee356aa))
+  Review of the previous commit: sending ControllerExpandVolume through the coalescing queue delayed every expand by the 30s window, ran it off the gRPC ctx and could still overlap two resizes of one volume.
+
+* **controller:** settle volume type changes on every resize path ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [87ecc7d](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/87ecc7d81ea90733c3d5156570d2e3d4e5517a65))
+  - ControllerExpandVolume goes through the same per-volume queue as ControllerModifyVolume, without a type: an expand that sent the type it read before a VolumeAttributesClass change could undo that change. - The CreateVolume retry that finds an existing disk resizes it through ResizeOrModifyDisk:...
+
+* **controller:** skip superseded type changes and lock the sidecar path ([!28](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/merge_requests/28), tytv2, [a6dd7e4](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/-/commit/a6dd7e41049efc88e962e789f2fe54486340940f))
+  Modify batches waiting for a volume's resize lock are not served in order, and an execute outlives the 60s RPC that started it. A retried older batch could take the lock after a newer one and put the disk back on a type the PVC no longer asks for. Each batch now gets a per-volume generation and g...
+
 ## [1.6.4](https://git.vngcloud.tech/vks/system-services/vngcloud-blockstorage-csi-driver/compare/v1.6.3...v1.6.4) (2026-12-12)
 
 ### Bug Fixes
